@@ -252,6 +252,80 @@ def api_news():
     return jsonify(d)
 
 
+COMM = {"GOLD": dict(sym="GC=F", unit="USD/oz", q="gold price", kw=("gold",)), "SILVER": dict(sym="SI=F", unit="USD/oz", q="silver price", kw=("silver",)),
+        "CRUDE OIL (WTI)": dict(sym="CL=F", unit="USD/bbl", q="crude oil price", kw=("crude", "oil", "opec", "brent"))}
+CFEEDS = ["https://economictimes.indiatimes.com/markets/commodities/rssfeeds/1808152121.cms", "https://oilprice.com/rss/main"]
+UPW = "ris rall surg jump gain higher climb soar record bullish rebound firm tension sanction draw haven".split()
+DNW = "fall fell drop slip slump lower declin tumble plung bearish weak pressure glut build oversuppl ceasefire sink".split()
+
+
+def csenti(t):
+    w = re.findall(r"[a-z]+", t.lower())
+    return sum(any(x.startswith(k) for x in w) for k in UPW) - sum(any(x.startswith(k) for x in w) for k in DNW)
+
+
+def comm_news(c):
+    items, seen = [], set()
+    for u in ["https://news.google.com/rss/search?q=" + up.quote(c["q"] + " when:1d") + "&hl=en-IN&gl=IN&ceid=IN:en"] + CFEEDS:
+        try:
+            for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
+                t = (i.findtext("title") or "").strip()
+                if not t or t in seen or ("news.google" not in u and not any(k in t.lower() for k in c["kw"])): continue
+                seen.add(t)
+                try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
+                except Exception: ts = 0
+                items.append(dict(title=t, link=i.findtext("link"), ts=ts, src=i.findtext("source") or up.urlparse(u).netloc.replace("www.", ""), score=csenti(t)))
+        except Exception:
+            pass
+    ist = timezone(timedelta(hours=5.5))
+    items = sorted(items, key=lambda x: -x["ts"])[:6]
+    for x in items: x["time"] = datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %H:%M") if x["ts"] else ""
+    return items
+
+
+def comm_price(c):
+    j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(c["sym"]) + "?interval=5m&range=1d", headers=H, timeout=8).json()["chart"]["result"][0]
+    m, q = j["meta"], j["indicators"]["quote"][0]
+    cl, vw, vs = [], 0, 0
+    for x, v in zip(q["close"], q["volume"]):
+        if x is None: continue
+        cl.append(x); vw += x * (v or 0); vs += v or 0
+    def ema(a, n):
+        k, e = 2 / (n + 1), a[0]
+        for x in a[1:]: e = x * k + e * (1 - k)
+        return e
+    price = m["regularMarketPrice"]; prev = m.get("chartPreviousClose") or m.get("previousClose") or cl[0]
+    return dict(price=round(price, 2), chg=round((price - prev) / prev * 100, 2), vwap=round(vw / vs if vs else sum(cl) / len(cl), 2),
+                e9=ema(cl, 9), e21=ema(cl, 21), high=m.get("regularMarketDayHigh"), low=m.get("regularMarketDayLow"))
+
+
+def comm(item):
+    name, c = item
+    with ThreadPoolExecutor(2) as ex:
+        fn = ex.submit(comm_news, c); fp = ex.submit(comm_price, c)
+        news_ = fn.result()
+        try: p = fp.result()
+        except Exception: p = None
+    ns = sum(x["score"] for x in news_[:5]); why = []; sc = 0
+    if p:
+        for ok, up_, dn_ in ((p["chg"] >= 0.3, "Up " + str(p["chg"]) + "% vs prev close", None), (p["chg"] <= -0.3, None, "Down " + str(p["chg"]) + "% vs prev close"),
+                             (p["price"] > p["vwap"], "Price above VWAP", None), (p["price"] < p["vwap"], None, "Price below VWAP"),
+                             (p["e9"] > p["e21"], "EMA9 > EMA21 (5-min uptrend)", None), (p["e9"] < p["e21"], None, "EMA9 < EMA21 (5-min downtrend)")):
+            if ok: sc += 1 if up_ else -1; why.append(up_ or dn_)
+    if ns: sc += 1 if ns > 0 else -1; why.append("News " + ("positive" if ns > 0 else "negative") + f" ({ns:+d})")
+    d = "UP" if sc >= 2 else "DOWN" if sc <= -2 else "SIDEWAYS"
+    return dict(name=name, unit=c["unit"], p=p and {k: (round(v, 2) if isinstance(v, float) else v) for k, v in p.items()}, direction=d, score=sc, why=why, news=news_, price_ok=bool(p))
+
+
+@app.route("/api/commodities")
+def api_comm():
+    if _cache.get("comm") and time.time() - _cache["comm"][0] < 60: return jsonify(_cache["comm"][1])
+    with ThreadPoolExecutor(3) as ex: items = list(ex.map(comm, COMM.items()))
+    d = dict(items=items, checked=datetime.now(timezone(timedelta(hours=5.5))).strftime("%H:%M:%S IST"))
+    _cache["comm"] = (time.time(), d)
+    return jsonify(d)
+
+
 @app.route("/api/scan")
 def api():
     cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1))
@@ -295,6 +369,9 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
 <div id="out"></div>
+<h2>Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
+<p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
+<p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
 <div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
 <div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
 <h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
@@ -323,6 +400,16 @@ function drawNews(){const o=$('#onlyst').checked,sc={Positive:'var(--g)',Negativ
  $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr><td class="mu">${x.time}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a></td></tr>`).join('')+'</table>':'<span class="mu">No matching news right now.</span>'}
 setInterval(()=>{const s=Math.max(0,Math.round((nxt-Date.now())/1000));$('#nwc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
 loadNews();setInterval(loadNews,300000);
+let cnx=0;
+async function loadComm(){try{const d=await(await fetch('/api/commodities')).json(),dc={UP:'var(--g)',DOWN:'var(--r)',SIDEWAYS:'var(--y)'},ar={UP:'▲',DOWN:'▼',SIDEWAYS:'◆'};
+ $('#cm').innerHTML=d.items.map(x=>`<div class="box"><b style="font-size:16px">${x.name}</b> <span class="pill" style="background:${dc[x.direction]}">${ar[x.direction]} ${x.direction}</span>
+ ${x.p?`<div style="font-size:22px;font-weight:700;margin:6px 0">${x.p.price} <span class="mu" style="font-size:12px">${x.unit}</span> <span class="${cl(x.p.chg)}" style="font-size:14px">${x.p.chg}%</span></div>
+ <div class="mu">VWAP ${x.p.vwap} · Day Low (support) <b class="g">${x.p.low}</b> · Day High (resistance) <b class="r">${x.p.high}</b></div>`:'<p class="y">Price data n/a (news-only view)</p>'}
+ <p class="mu">Score ${x.score>0?'+':''}${x.score}: ${x.why.join(' · ')||'no signals'}</p>
+ <ul style="padding-left:16px">${x.news.map(n=>`<li><span style="color:${n.score>0?'var(--g)':n.score<0?'var(--r)':'var(--mu)'}">●</span> <a href="${n.link}" target="_blank" rel="noopener">${n.title}</a> <span class="mu">${n.src} · ${n.time}</span></li>`).join('')||'<li class="mu">No news</li>'}</ul></div>`).join('');
+ $('#cmst').textContent='· last checked '+d.checked;cnx=Date.now()+120000}catch(e){$('#cmst').textContent='· error'}}
+setInterval(()=>{const s=Math.max(0,Math.round((cnx-Date.now())/1000));$('#cmc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
+loadComm();setInterval(loadComm,120000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
