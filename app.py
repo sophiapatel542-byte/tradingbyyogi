@@ -5,7 +5,7 @@ Run:  pip install flask requests
 Open: http://localhost:5000
 Educational tool only. Not SEBI-registered advice. NSE endpoints are unofficial.
 """
-import os, time, urllib.parse as up
+import os, random, time, urllib.parse as up
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, Response
@@ -20,19 +20,40 @@ POS = "profit surge jump gain rally upgrade buy order win record beat strong gro
 NEG = "loss fall drop slump downgrade sell probe fraud miss cut weak penalty plunge crash decline bearish debt raid".split()
 
 
+UAS = ["Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+       "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0",
+       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36 Edg/125.0.0.0",
+       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"]
+
+
 def warm():
-    S.cookies.clear(); S.get("https://www.nseindia.com", timeout=10); _t[0] = time.time()
+    """Fresh cookies with a random browser identity (UA rotates on every retry)."""
+    S.cookies.clear()
+    S.headers.clear()
+    S.headers.update({"User-Agent": random.choice(UAS), "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
+                      "Accept-Encoding": "gzip, deflate", "Connection": "keep-alive", "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+                      "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-origin"})
+    try:
+        S.get("https://www.nseindia.com", headers={"Accept": "text/html,application/xhtml+xml,*/*;q=0.8", "Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate", "Sec-Fetch-Site": "none"}, timeout=10)
+        S.get("https://www.nseindia.com/market-data/live-equity-market", timeout=10)
+    except requests.RequestException:
+        pass
+    _t[0] = time.time()
 
 
 def nse(path, **params):
     if time.time() - _t[0] > 240: warm()
-    for _ in range(2):
-        r = S.get("https://www.nseindia.com/api/" + path, params=params, timeout=10)
-        if r.status_code == 200:
-            try: return r.json()
-            except ValueError: pass
+    r = None
+    for _ in range(3):
+        try:
+            r = S.get("https://www.nseindia.com/api/" + path, params=params, timeout=12)
+            if r.status_code == 200: return r.json()
+        except (requests.RequestException, ValueError):
+            pass
         warm()
-    raise RuntimeError(f"NSE ne data nakarla ({path}, status {r.status_code}). Thoda velane retry kar.")
+    code = r.status_code if r is not None else "no response"
+    raise RuntimeError(f"NSE ne data nakarla ({path}, status {code}). " + ("NSE ne ha server IP block kela asava, PC var chalva." if code in (401, 403) else "Thoda velane retry kar."))
 
 
 def tick(x): return round(x * 20) / 20
