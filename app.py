@@ -52,6 +52,36 @@ def news(name):
     return items, sc
 
 
+def hist(sym):
+    try:
+        t = datetime.now(timezone(timedelta(hours=5.5)))
+        rows = nse("historical/cm/equity", symbol=sym, series='["EQ"]', **{"from": (t - timedelta(days=45)).strftime("%d-%m-%Y"), "to": t.strftime("%d-%m-%Y")})["data"]
+        rows = [r for r in sorted(rows, key=lambda r: r["CH_TIMESTAMP"]) if r["CH_TIMESTAMP"] < t.strftime("%Y-%m-%d")]
+        v = [r["CH_TOT_TRADED_QTY"] for r in rows[-20:]]
+        l = rows[-1]; H, L, C = l["CH_TRADE_HIGH_PRICE"], l["CH_TRADE_LOW_PRICE"], l["CH_CLOSING_PRICE"]; p = (H + L + C) / 3
+        return dict(avg=sum(v) / len(v), piv=dict(s2=tick(p - (H - L)), s1=tick(2 * p - H), p=tick(p), r1=tick(2 * p - L), r2=tick(p + (H - L))))
+    except Exception:
+        return None
+
+
+def options(sym, idx=False):
+    """PCR, max pain, max OI support/resistance, OI change -> signal (+1 bullish, -1 bearish, 0 neutral)."""
+    try:
+        rc = nse("option-chain-indices" if idx else "option-chain-equities", symbol=sym)["records"]
+        exp = rc["expiryDates"][0]; rows = [d for d in rc["data"] if d["expiryDate"] == exp]
+        ce = {d["strikePrice"]: d["CE"] for d in rows if "CE" in d}; pe = {d["strikePrice"]: d["PE"] for d in rows if "PE" in d}
+        coi, poi = sum(v["openInterest"] for v in ce.values()), sum(v["openInterest"] for v in pe.values())
+        dc, dp = sum(v["changeinOpenInterest"] for v in ce.values()), sum(v["changeinOpenInterest"] for v in pe.values())
+        ks = sorted(set(ce) | set(pe))
+        mp = min(ks, key=lambda k: sum(ce[s]["openInterest"] * max(0, k - s) for s in ce) + sum(pe[s]["openInterest"] * max(0, s - k) for s in pe))
+        pcr = round(poi / coi, 2) if coi else 0
+        sig = 1 if (pcr >= 1.1 and dp > dc) else -1 if (pcr <= 0.9 and dc > dp) else 0
+        return dict(pcr=pcr, maxpain=mp, support=max(pe, key=lambda k: pe[k]["openInterest"]), resistance=max(ce, key=lambda k: ce[k]["openInterest"]),
+                    signal=sig, label={1: "Bullish (Put writing)", -1: "Bearish (Call writing)", 0: "Neutral"}[sig], expiry=exp)
+    except Exception:
+        return None
+
+
 def analyse(s, sec_name, sec_pc, short, capital, risk_pct):
     sym, ltp = s["symbol"], s["lastPrice"]
     q = nse("quote-equity", symbol=sym)
@@ -62,32 +92,33 @@ def analyse(s, sec_name, sec_pc, short, capital, risk_pct):
         j = nse("chart-databyindex", index=sym + "EQN")
         g = j.get("grapthData") or j.get("graphData") or []
         if g:
-            t0 = g[0][0]
-            pts = [p[1] for p in g if p[0] <= t0 + 15 * 60000]
+            t0 = g[0][0]; pts = [p[1] for p in g if p[0] <= t0 + 15 * 60000]
             orh, orl = max(pts), min(pts); orb_ready = g[-1][0] - t0 > 15 * 60000
     except Exception:
         pass
     A = ltp < vwap if short else ltp > vwap
     B = bool(orb_ready and (ltp < orl if short else ltp > orh))
     C = (sec_pc < -0.3) if short else (sec_pc > 0.3)
-    if short:
-        sl = min(max(vwap, ltp * 1.004) * 1.0005, ltp * 1.012)
-    else:
-        sl = max(min(vwap, ltp * 0.996) * 0.9995, ltp * 0.988)
+    sl = min(max(vwap, ltp * 1.004) * 1.0005, ltp * 1.012) if short else max(min(vwap, ltp * 0.996) * 0.9995, ltp * 0.988)
     risk = abs(sl - ltp); d = -1 if short else 1
     tg = [tick(ltp + d * risk * m) for m in (1.5, 2, 3)]
     qty = int(capital * risk_pct / 100 / risk) if risk else 0
-    items, ns = news(name)
-    aligned = ns * (-1 if short else 1)
-    passed = A + B + C
-    if passed == 3 and aligned >= -1: v = "SHORT NOW" if short else "BUY NOW"
-    elif passed >= 2 and aligned >= -2: v = "WAIT FOR TRIGGER"
-    else: v = "AVOID"
-    if passed == 3 and aligned <= -2: v = "WAIT FOR TRIGGER"
+    items, ns = news(name); N = (ns * (-1 if short else 1)) >= 0
+    hv = hist(sym) or {}; vr = round(s.get("totalTradedVolume", 0) / hv["avg"], 2) if hv.get("avg") else None
+    V = bool(vr and vr >= 1.0)
+    op = options(sym); O = bool(op and op["signal"] == (-1 if short else 1))
+    score = A + B + C + V + O + N
+    v = ("SHORT NOW" if short else "BUY NOW") if (A and B and score >= 5) else "WAIT FOR TRIGGER" if score >= 4 else "AVOID"
     return dict(symbol=sym, name=name, sector=sec_name, side="SHORT" if short else "BUY", ltp=ltp, pchange=s["pChange"],
-                volume=s.get("totalTradedVolume"), vwap=round(vwap, 2), orh=orh, orl=orl, orb_ready=orb_ready,
-                A=A, B=B, C=C, entry=tick(ltp), sl=tick(sl), targets=tg, qty=qty, risk_per_share=round(risk, 2),
-                news=items, news_score=ns, verdict=v)
+                volume=s.get("totalTradedVolume"), vwap=round(vwap, 2), orh=orh, orl=orl, orb_ready=orb_ready, A=A, B=B, C=C, V=V, O=O, N=N,
+                vr=vr, op=op, piv=hv.get("piv"), score=score, entry=tick(ltp), sl=tick(sl), targets=tg, qty=qty,
+                risk_per_share=round(risk, 2), news=items, news_score=ns, verdict=v)
+
+
+def mv_item(r):
+    nm = (r.get("meta") or {}).get("companyName") or r["symbol"]
+    items, sc = news(nm)
+    return dict(symbol=r["symbol"], name=nm, ltp=r["lastPrice"], pchange=r["pChange"], volume=r.get("totalTradedVolume"), news=items, score=sc)
 
 
 def scan(capital, risk_pct):
@@ -97,31 +128,37 @@ def scan(capital, risk_pct):
     nf, nb = idx["NIFTY 50"]["percentChange"], idx.get("NIFTY BANK", {}).get("percentChange", 0)
     gr = sum(d["percentChange"] > 0 for d in sec) / (len(sec) or 1)
     bias = "BEARISH" if (nf <= -0.2 and gr <= 0.4) else "BULLISH" if (nf >= 0.2 and gr >= 0.6) else "NEUTRAL"
-    now = datetime.now(timezone(timedelta(hours=5.5)))
-    mins = now.hour * 60 + now.minute
+    now = datetime.now(timezone(timedelta(hours=5.5))); mins = now.hour * 60 + now.minute
     out = dict(bias=bias, nifty=nf, banknifty=nb, green_ratio=round(gr, 2), time=now.strftime("%d %b %H:%M IST"),
                market_open=now.weekday() < 5 and 555 <= mins <= 930,
-               sectors=[dict(name=d["index"], pc=d["percentChange"]) for d in sec], trades=[])
+               sectors=[dict(name=d["index"], pc=d["percentChange"]) for d in sec], trades=[], movers=[])
+    try:
+        rows = [r for r in nse("equity-stockIndices", index="NIFTY 500")["data"] if not r.get("priority")]
+    except Exception:
+        rows = []
+    up = sorted([r for r in rows if r["pChange"] >= 2], key=lambda r: -r["pChange"])
+    dn = sorted([r for r in rows if r["pChange"] <= -2], key=lambda r: r["pChange"])
+    pick = up[:8] if bias == "BULLISH" else dn[:8] if bias == "BEARISH" else up[:4] + dn[:4]
+    with ThreadPoolExecutor(6) as ex:
+        fo, fb = ex.submit(options, "NIFTY", True), ex.submit(options, "BANKNIFTY", True)
+        out["movers"] = list(ex.map(mv_item, pick))
+        out["nifty_opt"], out["bank_opt"] = fo.result(), fb.result()
     if bias == "NEUTRAL": return out
     short = bias == "BEARISH"
     order = sec if short else sec[::-1]
-    jobs = []
+    jobs = [(r, dict(index="MOVER >=2%", percentChange=nf)) for r in pick[:3]]
+    seen = {r["symbol"] for r, _ in jobs}
     for sd, n in ((order[0], 3), (order[1], 2)):
-        try:
-            rows = [r for r in nse("equity-stockIndices", index=sd["index"])["data"] if not r.get("priority")]
-        except Exception:
-            continue
-        rows = [r for r in rows if (r["pChange"] <= -0.5 if short else r["pChange"] >= 0.5)]
-        rows.sort(key=lambda r: r["pChange"], reverse=not short)
-        jobs += [(r, sd) for r in rows[:n]]
-
+        try: rs = [r for r in nse("equity-stockIndices", index=sd["index"])["data"] if not r.get("priority")]
+        except Exception: continue
+        rs = sorted([r for r in rs if (r["pChange"] <= -0.5 if short else r["pChange"] >= 0.5) and r["symbol"] not in seen], key=lambda r: r["pChange"], reverse=not short)
+        jobs += [(r, sd) for r in rs[:n]]
     def run(j):
         r, sd = j
         try: return analyse(r, sd["index"], sd["percentChange"], short, capital, risk_pct)
-        except Exception as ex: out.setdefault("warnings", []).append(f"{r['symbol']}: {ex}")
-
+        except Exception as e: out.setdefault("warnings", []).append(f"{r['symbol']}: {e}")
     with ThreadPoolExecutor(5) as ex:
-        out["trades"] = [t for t in ex.map(run, jobs) if t]
+        out["trades"] = [t for t in ex.map(run, jobs[:6]) if t]
     return out
 
 
@@ -141,52 +178,74 @@ def home(): return Response(PAGE, mimetype="text/html")
 
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Trading King Scanner</title><style>
-:root{--bg:#f6f7f9;--card:#fff;--tx:#111827;--mu:#6b7280;--bd:#e5e7eb;--g:#16a34a;--r:#dc2626;--y:#d97706}
-@media(prefers-color-scheme:dark){:root{--bg:#0f1420;--card:#171e2e;--tx:#e5e7eb;--mu:#9ca3af;--bd:#273046}}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px system-ui,sans-serif;padding:16px;max-width:1000px;margin:auto}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin:12px 0}
-h1{font-size:20px}h2{font-size:16px;margin:0 0 8px}.mu{color:var(--mu);font-size:13px}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
-input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:8px;background:var(--card);color:var(--tx)}
-button{padding:7px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;cursor:pointer}
-.g{color:var(--g)}.r{color:var(--r)}.pill{padding:3px 10px;border-radius:99px;font-weight:700;color:#fff}
-.bar{display:flex;align-items:center;gap:8px;font-size:13px;margin:3px 0}.bar i{display:block;height:8px;border-radius:4px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:8px;margin:10px 0}.grid div{border:1px solid var(--bd);border-radius:8px;padding:8px}
-.grid b{display:block;font-size:16px}a{color:#2563eb}</style></head><body>
-<h1>Trading King Scanner <span class="mu">· live NSE + Moneycontrol news</span></h1>
-<div class="card row">Capital ₹ <input id="cap" type="number" value="100000"> Risk % <input id="rk" type="number" step="0.1" value="1">
-<button onclick="load()">Refresh</button><span id="st" class="mu"></span></div>
+<title>Intraday Stock Selection Dashboard</title><style>
+:root{color-scheme:light;--nv:#0f172a;--mu:#64748b;--bd:#e2e8f0;--bl:#0b7bc1;--g:#16a34a;--r:#dc2626;--y:#d97706}
+*{box-sizing:border-box}body{margin:0;background:#fff;color:var(--nv);font:14px/1.5 Roboto,system-ui,sans-serif;padding:24px 16px;max-width:960px;margin:auto}
+body:before{content:"INTRADAY SCANNER";position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font:900 90px sans-serif;color:rgba(15,23,42,.035);transform:rotate(-30deg);pointer-events:none;z-index:0}
+main{position:relative;z-index:1}h1{font-size:24px;margin:0}.sub{color:var(--mu);margin:2px 0 14px}
+h2{font-size:18px;border-left:5px solid var(--bl);padding-left:10px;margin:28px 0 12px}
+.box{border:1px solid var(--bd);border-radius:8px;padding:14px;background:#fff}.two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.reg{border:1px solid var(--bd);border-top:4px solid var(--bd);border-radius:8px;padding:14px;opacity:.55}.reg.on{opacity:1;box-shadow:0 2px 10px rgba(0,0,0,.08)}
+.reg.bu.on{border-top-color:var(--g)}.reg.be.on{border-top-color:var(--r)}.reg b{display:block;margin-bottom:4px}
+.tag{font-size:11px;font-weight:700;color:#fff;border-radius:99px;padding:2px 8px;margin-left:6px}
+table{width:100%;border-collapse:collapse;border:1px solid var(--bd);font-size:13px}th{background:#f1f5f9;text-align:left;padding:8px;color:var(--mu);font-size:12px}
+td{padding:8px;border-top:1px solid var(--bd)}.tw{overflow-x:auto}
+.g{color:var(--g)}.r{color:var(--r)}.y{color:var(--y)}.mu{color:var(--mu)}
+.lv{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:8px;margin:10px 0}.lv div{border:1px solid var(--bd);border-radius:8px;padding:8px;font-size:12px;color:var(--mu)}.lv b{display:block;font-size:16px;color:var(--nv)}
+.ck{display:grid;grid-template-columns:1fr 1fr;gap:10px}.ck div{border:1px solid var(--bd);border-radius:8px;padding:10px;font-size:13px}
+.ck span{display:inline-block;width:22px;height:22px;border-radius:50%;color:#fff;text-align:center;line-height:22px;font-weight:700;margin-right:6px}
+.gd{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;text-align:center}.gd div{border:1px solid var(--bd);border-top:4px solid var(--bl);border-radius:8px;padding:12px;font-size:12px;color:var(--mu)}.gd b{display:block;font-size:20px;color:var(--nv)}
+.pill{padding:3px 10px;border-radius:99px;font-weight:700;color:#fff;font-size:12px}a{color:var(--bl)}li{margin:2px 0}
+input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}button{padding:7px 14px;border:0;border-radius:6px;background:var(--bl);color:#fff;cursor:pointer}
+.ft{margin-top:30px;border-top:1px solid var(--bd);padding-top:10px;color:var(--mu);font-size:12px}
+@media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
+<h1>Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
+<div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
 <div id="out"></div>
-<p class="mu">⚠ Educational tool, SEBI-registered advice nahi. Signals rule-based ahet, profit cha guarantee nahi. Max 2 trades/day, risk 1–1.5%. Pahile paper-trade kara.</p>
+<div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
+<div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
+<h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
+<div class="ft">Educational tool, not SEBI-registered advice. Signals are rule-based, no guarantee of profit. NSE data is unofficial and may be delayed or blocked.</div>
 <script>
 const $=s=>document.querySelector(s),cl=v=>v>=0?'g':'r',col=v=>/BUY|SHORT/.test(v)?'var(--g)':v.startsWith('WAIT')?'var(--y)':'var(--r)';
-const ck=(b,t)=>`<span class="${b?'g':'r'}">${b?'✔':'✘'} ${t}</span>`;
-async function load(){
- $('#st').textContent='Loading…';
+const stt=p=>p<=-2?'Severe Breakdown':p<=-1?'Moderate Weakness':p<-.2?'Mild Selling':p<.2?'Defensive / Flat':p<1?'Mild Strength':'Outperforming (Green)';
+async function load(){$('#st').textContent='Loading…';
  try{const d=await(await fetch(`/api/scan?capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
   if(d.error){$('#st').textContent='Error: '+d.error;return}
-  $('#st').textContent=(d.market_open?'🟢 Market open':'🔴 Market closed (last session data)')+' · '+d.time;render(d)}
- catch(e){$('#st').textContent='Error: '+e}}
-function render(d){
- const bc=d.bias=='BULLISH'?'var(--g)':d.bias=='BEARISH'?'var(--r)':'var(--y)';
- let h=`<div class="card"><h2>Market bias: <span class="pill" style="background:${bc}">${d.bias}</span></h2>
- Nifty 50 <b class="${cl(d.nifty)}">${d.nifty}%</b> · Bank Nifty <b class="${cl(d.banknifty)}">${d.banknifty}%</b> · Green sectors ${Math.round(d.green_ratio*100)}%
- ${d.bias=='NEUTRAL'?'<p><b>NO TRADE</b> – market direction clear nahi. Capital preservation pahile.</p>':''}</div>`;
- const mx=Math.max(...d.sectors.map(s=>Math.abs(s.pc)),.1);
- h+='<div class="card"><h2>Sector heatmap</h2>'+d.sectors.map(s=>`<div class="bar"><span style="width:200px">${s.name}</span><i style="width:${Math.abs(s.pc)/mx*150}px;background:var(--${s.pc>=0?'g':'r'})"></i><span class="${cl(s.pc)}">${s.pc}%</span></div>`).join('')+'</div>';
- d.trades.forEach(t=>{h+=`<div class="card"><div class="row"><h2 style="margin:0">${t.symbol}</h2><span class="mu">${t.sector}</span>
- <span class="pill" style="background:${col(t.verdict)}">${t.verdict}</span></div>
- <p>LTP ₹${t.ltp} <b class="${cl(t.pchange)}">${t.pchange}%</b> · VWAP ₹${t.vwap} · OR High/Low ${t.orh??'-'} / ${t.orl??'-'}${t.orb_ready?'':' (ORB 9:30 nantar)'}</p>
- <div class="row">${ck(t.A,'VWAP side')} ${ck(t.B,'ORB breakout')} ${ck(t.C,'Sector sync')} <span>News score: <b class="${cl(t.news_score*(t.side=='BUY'?1:-1))}">${t.news_score}</b></span></div>
- ${t.verdict=='AVOID'?'':`<div class="grid"><div>Entry<b>₹${t.entry}</b></div><div>Stop Loss<b class="r">₹${t.sl}</b></div>
- <div>T1 (1:1.5)<b class="g">₹${t.targets[0]}</b></div><div>T2 (1:2)<b class="g">₹${t.targets[1]}</b></div><div>T3 (1:3)<b class="g">₹${t.targets[2]}</b></div>
- <div>Qty<b>${t.qty}</b><span class="mu">risk/sh ₹${t.risk_per_share}</span></div></div>
- <p class="mu">T1 var 50% book kara ani SL entry var ana.</p>`}
- <b>Moneycontrol news</b><ul>${t.news.map(n=>`<li><a href="${n.link}" target="_blank" rel="noopener">${n.title}</a></li>`).join('')||'<li class="mu">Garje chya news nahit</li>'}</ul></div>`});
- if(d.warnings)h+=`<p class="mu">${d.warnings.join('<br>')}</p>`;
- $('#out').innerHTML=h}
+  $('#st').textContent=(d.market_open?'🟢 Market open':'🔴 Market closed (last session data)')+' · '+d.time;render(d);hist(d)}catch(e){$('#st').textContent='Error: '+e}}
+const op=(n,o)=>o?`<b>${n}</b>: PCR <b>${o.pcr}</b> · Max Pain ${o.maxpain} · Support (max Put OI) <b class="g">${o.support}</b> · Resistance (max Call OI) <b class="r">${o.resistance}</b> · ${o.label}<br>`:`<b>${n}</b>: option data n/a<br>`;
+function extra(d){let h=`<div class="box" style="margin:10px 0">${op('NIFTY',d.nifty_opt)}${op('BANKNIFTY',d.bank_opt)}</div><h2>Movers beyond ±2% &amp; Moneycontrol News</h2>`;
+ if(!d.movers.length)return h+'<p class="mu">No stock moved more than 2% in the market direction.</p>';
+ return h+d.movers.map(x=>`<div class="box" style="margin-bottom:10px"><b>${x.symbol}</b> <span class="mu">${x.name}</span> <b class="${cl(x.pchange)}">${x.pchange}%</b> · Vol ${(x.volume||0).toLocaleString('en-IN')} · news score <b class="${cl(x.score)}">${x.score}</b><ul>${x.news.map(n=>`<li><a href="${n.link}" target="_blank" rel="noopener">${n.title}</a></li>`).join('')||'<li class="mu">No recent news found</li>'}</ul></div>`).join('')}
+function hist(d){try{const day=new Date().toISOString().slice(0,10);
+ localStorage.setItem('scan_'+day,JSON.stringify({t:d.time,bias:d.bias,n:d.nifty,b:d.banknifty,tr:d.trades.map(t=>({s:t.symbol,sd:t.side,v:t.verdict,e:t.entry,sl:t.sl,t1:t.targets[0],t2:t.targets[1],t3:t.targets[2]}))}));
+ const ks=Object.keys(localStorage).filter(k=>k.startsWith('scan_')).sort().reverse().slice(0,15);
+ $('#hist').innerHTML='<h2>Past Scans (old data)</h2><div class="tw"><table><tr><th>Date</th><th>Bias</th><th>Nifty</th><th>BankNifty</th><th>Trade ideas</th></tr>'+ks.map(k=>{const x=JSON.parse(localStorage[k]);return `<tr><td>${k.slice(5)}<br><span class="mu">${x.t}</span></td><td>${x.bias}</td><td class="${cl(x.n)}">${x.n}%</td><td class="${cl(x.b)}">${x.b}%</td><td>${x.tr.map(y=>`${y.s} ${y.sd} @${y.e} SL ${y.sl} T ${y.t1}/${y.t2}/${y.t3} (${y.v})`).join('<br>')||'No trade'}</td></tr>`}).join('')+'</table></div>'}catch(e){}}
+function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
+ let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
+ <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
+ <div class="reg be ${be?'on':''}"><b>BEARISH MARKET REGIME${be?'<span class="tag" style="background:var(--r)">TODAY</span>':''}</b>Indices lower, red breadth dominates.<br>Directive: <b>Short (Sell on Rise)</b>. Focus only on top losing sectors. No buying.</div></div>
+ <p>Nifty 50 <b class="${cl(d.nifty)}">${d.nifty}%</b> · Bank Nifty <b class="${cl(d.banknifty)}">${d.banknifty}%</b> · Green sectors <b>${Math.round(d.green_ratio*100)}%</b>${d.bias=='NEUTRAL'?' · <b class="y">NEUTRAL → TAKE NO TRADE</b>':''}</p>`;
+ h+=extra(d);
+ const ord=bu?[...d.sectors].reverse():d.sectors;
+ const act=(s,i)=>{if(Math.abs(s.pc)<.2)return'No Clear Trade Bias';if(be||bu){const w=be?s.pc>0:s.pc<0;if(w)return be?'Do NOT Short (Counter-trend Trap)':'Do NOT Buy (Counter-trend Trap)';return i==0?(be?'Primary Short Target (Drill Down)':'Primary Long Target (Drill Down)'):i==1?'Secondary Watchlist':'Neutral / Avoid'}return'Wait: no clear bias'};
+ h+=`<h2>Stage 2: Sectoral Heatmap</h2><div class="tw"><table><tr><th>Sectoral Index</th><th>Current Status</th><th>% Change</th><th>Market Action Plan</th></tr>`+ord.map((s,i)=>`<tr><td><b>${s.name}</b></td><td>${stt(s.pc)}</td><td class="${cl(s.pc)}"><b>${s.pc}%</b></td><td>${act(s,i)}</td></tr>`).join('')+'</table></div>';
+ if(d.trades.length){h+=`<h2>Stage 3: Top Candidates</h2><div class="tw"><table><tr><th>Symbol</th><th>Sector</th><th>LTP (₹)</th><th>% Change</th><th>Volume</th><th>Selection Verdict</th></tr>`+d.trades.map((t,i)=>`<tr><td><b>${t.symbol}</b></td><td>${t.sector}</td><td>₹${t.ltp}</td><td class="${cl(t.pchange)}"><b>${t.pchange}%</b></td><td>${(t.volume||0).toLocaleString('en-IN')}</td><td><span class="pill" style="background:${col(t.verdict)}">${t.verdict}</span></td></tr>`).join('')+'</table></div>';
+ h+=`<h2>The 4-Step Technical Verification</h2>`;
+ d.trades.forEach(t=>{const sh=t.side=='SHORT',m=(b)=>`<span style="background:${b?'var(--g)':'var(--r)'}">${b?'✔':'✘'}</span>`;
+  h+=`<div class="box" style="margin-bottom:14px"><b style="font-size:16px">${t.symbol}</b> <span class="mu">${t.name} · ${t.side}</span> <span class="pill" style="background:${col(t.verdict)}">${t.verdict}</span>
+  ${t.verdict=='AVOID'?'':`<div class="lv"><div>Entry<b>₹${t.entry}</b></div><div>Stop Loss<b class="r">₹${t.sl}</b></div><div>Target 1 (1:1.5)<b class="g">₹${t.targets[0]}</b></div><div>Target 2 (1:2)<b class="g">₹${t.targets[1]}</b></div><div>Target 3 (1:3)<b class="g">₹${t.targets[2]}</b></div><div>Quantity<b>${t.qty}</b>risk/share ₹${t.risk_per_share}</div></div>`}
+  <div class="ck"><div>${m(t.A)}<b>A. VWAP ${sh?'Resistance':'Support'}</b><br>LTP ₹${t.ltp} vs VWAP ₹${t.vwap}. Must be ${sh?'below':'above'} VWAP.</div>
+  <div>${m(t.B)}<b>B. Opening Range ${sh?'Breakdown':'Breakout'}</b><br>OR High ${t.orh??'-'} / Low ${t.orl??'-'}${t.orb_ready?'':' (valid after 09:30)'}</div>
+  <div>${m(t.C)}<b>C. Sector Correlation</b><br>${t.sector} and stock must move together.</div>
+  <div>${m(true)}<b>D. Risk-to-Reward &gt; 1:2</b><br>T2 = 1:2, T3 = 1:3.</div>
+  <div>${m(t.V)}<b>E. Volume</b><br>${t.vr??'n/a'}x of 20-day avg (need ≥1.0x)</div>
+  <div>${m(t.O)}<b>F. Option Chain</b><br>${t.op?`PCR ${t.op.pcr} · ${t.op.label}`:'Not in F&O / n/a'}</div></div>
+  <p class="mu">Score <b>${t.score}/6</b> (VWAP, ORB, Sector, Volume, Options, News)${t.piv?` · Pivots S2 ${t.piv.s2} · S1 ${t.piv.s1} · P ${t.piv.p} · R1 ${t.piv.r1} · R2 ${t.piv.r2}`:''}${t.op?` · OI Support ${t.op.support} · OI Resistance ${t.op.resistance} · Max Pain ${t.op.maxpain}`:''}</p>
+  <p><b>Moneycontrol news</b> · score <b class="${cl(t.news_score*(sh?-1:1))}">${t.news_score}</b></p><ul>${t.news.map(n=>`<li><a href="${n.link}" target="_blank" rel="noopener">${n.title}</a></li>`).join('')||'<li class="mu">No recent news found</li>'}</ul></div>`})}
+ if(d.warnings)h+=`<p class="mu">${d.warnings.join('<br>')}</p>`;$('#out').innerHTML=h}
 load();setInterval(load,30000);
-</script></body></html>"""
+</script></main></body></html>"""
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
