@@ -5,7 +5,7 @@ Run:  pip install flask requests
 Open: http://localhost:5000
 Educational tool only. Not SEBI-registered advice. NSE endpoints are unofficial.
 """
-import os, random, time, urllib.parse as up
+import os, re, email.utils, random, time, urllib.parse as up
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, Response
@@ -183,6 +183,75 @@ def scan(capital, risk_pct):
     return out
 
 
+FEEDS = ["https://www.moneycontrol.com/rss/buzzingstocks.xml", "https://www.moneycontrol.com/rss/marketreports.xml",
+         "https://www.moneycontrol.com/rss/latestnews.xml", "https://www.moneycontrol.com/rss/business.xml"]
+ALIAS = ("RELIANCE=Reliance;TCS=TCS;INFY=Infosys;HDFCBANK=HDFC Bank;ICICIBANK=ICICI Bank;SBIN=SBI|State Bank of India;AXISBANK=Axis Bank;KOTAKBANK=Kotak Mahindra Bank|Kotak Bank;"
+         "BAJFINANCE=Bajaj Finance;LT=L&T|Larsen;ITC=ITC;HINDUNILVR=HUL|Hindustan Unilever;BHARTIARTL=Airtel;MARUTI=Maruti;TATAMOTORS=Tata Motors;TATASTEEL=Tata Steel;"
+         "JSWSTEEL=JSW Steel;HINDALCO=Hindalco;VEDL=Vedanta;ADANIENT=Adani Enterprises;ADANIPORTS=Adani Ports;ONGC=ONGC;NTPC=NTPC;POWERGRID=Power Grid;COALINDIA=Coal India;"
+         "SUNPHARMA=Sun Pharma;DRREDDY=Dr Reddy;CIPLA=Cipla;WIPRO=Wipro;HCLTECH=HCL Tech;TECHM=Tech Mahindra;M&M=Mahindra & Mahindra;TITAN=Titan;ASIANPAINT=Asian Paints;"
+         "ULTRACEMCO=UltraTech;ETERNAL=Zomato|Eternal;PAYTM=Paytm;IRCTC=IRCTC;SAIL=SAIL;NMDC=NMDC;JINDALSTEL=Jindal Steel;DLF=DLF;YESBANK=Yes Bank;PNB=PNB|Punjab National Bank;"
+         "BANKBARODA=Bank of Baroda;HAL=HAL|Hindustan Aeronautics;BEL=Bharat Electronics;NATIONALUM=NALCO|National Aluminium;HINDCOPPER=Hindustan Copper")
+_nm = {"t": 0, "p": []}
+POS2 = "profit surge jump gain rally upgrade buy order win record beat strong growth bullish rise rises target dividend soar high expansion approval bags wins hike".split()
+NEG2 = "loss fall falls drop slump downgrade sell probe fraud miss cut weak penalty plunge crash decline bearish debt raid tumble slip sinks lower warns ban default resign".split()
+
+
+def senti(t):
+    w = re.findall(r"[a-z]+", t.lower())
+    sc = sum(any(x.startswith(k) for x in w) for k in POS2) - sum(any(x.startswith(k) for x in w) for k in NEG2)
+    return ("Positive" if sc > 0 else "Negative" if sc < 0 else "Neutral"), sc
+
+
+def patterns():
+    if _nm["p"] and time.time() - _nm["t"] < 3600: return _nm["p"]
+    names = {}
+    try:
+        for r in nse("equity-stockIndices", index="NIFTY 500")["data"]:
+            if r.get("priority"): continue
+            n = re.sub(r"\b(limited|ltd\.?|corporation|corp\.?)\b|\(.*?\)", "", (r.get("meta") or {}).get("companyName") or "", flags=re.I).strip(" .")
+            names[r["symbol"]] = ([n] if len(n) >= 5 else [], r["pChange"])
+    except Exception:
+        pass
+    for a in ALIAS.split(";"):
+        s, al = a.split("=")
+        names.setdefault(s, ([], None))[0].extend(al.split("|"))
+    p = [(s, re.compile(r"(?<![A-Za-z])(" + "|".join(re.escape(x) for x in al) + r")(?![A-Za-z])", re.I), pc) for s, (al, pc) in names.items() if al]
+    _nm.update(p=p, t=time.time())
+    return p
+
+
+def news_feed():
+    items, seen = [], set()
+    urls = FEEDS + ["https://news.google.com/rss/search?q=" + up.quote("moneycontrol stocks when:1d") + "&hl=en-IN&gl=IN&ceid=IN:en"]
+    for u in urls:
+        if items and "google" in u: break
+        try:
+            for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
+                t = (i.findtext("title") or "").strip()
+                if t and t not in seen:
+                    seen.add(t)
+                    try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
+                    except Exception: ts = 0
+                    items.append(dict(title=t, link=i.findtext("link"), ts=ts))
+        except Exception:
+            pass
+    return sorted(items, key=lambda x: -x["ts"])[:70]
+
+
+@app.route("/api/news")
+def api_news():
+    if _cache.get("news") and time.time() - _cache["news"][0] < 60: return jsonify(_cache["news"][1])
+    pats, ist = patterns(), timezone(timedelta(hours=5.5))
+    out = []
+    for x in news_feed():
+        sent, sc = senti(x["title"])
+        out.append(dict(title=x["title"], link=x["link"], sentiment=sent, score=sc, stocks=[dict(symbol=s, pc=pc) for s, r, pc in pats if r.search(x["title"])][:3],
+                        time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %H:%M") if x["ts"] else ""))
+    d = dict(items=out, checked=datetime.now(ist).strftime("%H:%M:%S IST"))
+    _cache["news"] = (time.time(), d)
+    return jsonify(d)
+
+
 @app.route("/api/scan")
 def api():
     cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1))
@@ -222,6 +291,9 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
 <h1>Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
 <div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
+<h2>Moneycontrol Live News <span id="nwst" class="mu" style="font-size:12px"></span></h2>
+<div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
+ &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
 <div id="out"></div>
 <div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
 <div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
@@ -242,6 +314,15 @@ function hist(d){try{const day=new Date().toISOString().slice(0,10);
  localStorage.setItem('scan_'+day,JSON.stringify({t:d.time,bias:d.bias,n:d.nifty,b:d.banknifty,tr:d.trades.map(t=>({s:t.symbol,sd:t.side,v:t.verdict,e:t.entry,sl:t.sl,t1:t.targets[0],t2:t.targets[1],t3:t.targets[2]}))}));
  const ks=Object.keys(localStorage).filter(k=>k.startsWith('scan_')).sort().reverse().slice(0,15);
  $('#hist').innerHTML='<h2>Past Scans (old data)</h2><div class="tw"><table><tr><th>Date</th><th>Bias</th><th>Nifty</th><th>BankNifty</th><th>Trade ideas</th></tr>'+ks.map(k=>{const x=JSON.parse(localStorage[k]);return `<tr><td>${k.slice(5)}<br><span class="mu">${x.t}</span></td><td>${x.bias}</td><td class="${cl(x.n)}">${x.n}%</td><td class="${cl(x.b)}">${x.b}%</td><td>${x.tr.map(y=>`${y.s} ${y.sd} @${y.e} SL ${y.sl} T ${y.t1}/${y.t2}/${y.t3} (${y.v})`).join('<br>')||'No trade'}</td></tr>`}).join('')+'</table></div>'}catch(e){}}
+let NW=[],NF='all',seenT=new Set(),newSet=new Set(),first=true,nxt=0;
+async function loadNews(){try{const d=await(await fetch('/api/news')).json();
+ d.items.forEach(x=>{if(!first&&!seenT.has(x.title))newSet.add(x.title);seenT.add(x.title)});first=false;NW=d.items;
+ $('#nwst').textContent='· last checked '+d.checked;nxt=Date.now()+300000;drawNews()}catch(e){$('#nwst').textContent='· news error'}}
+function drawNews(){const o=$('#onlyst').checked,sc={Positive:'var(--g)',Negative:'var(--r)',Neutral:'var(--mu)'};
+ const L=NW.filter(x=>(!o||x.stocks.length)&&(NF=='all'||(NF=='pos'?x.score>0:x.score<0)));
+ $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr><td class="mu">${x.time}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a></td></tr>`).join('')+'</table>':'<span class="mu">No matching news right now.</span>'}
+setInterval(()=>{const s=Math.max(0,Math.round((nxt-Date.now())/1000));$('#nwc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
+loadNews();setInterval(loadNews,300000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
