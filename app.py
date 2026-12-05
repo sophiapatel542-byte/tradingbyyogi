@@ -466,6 +466,20 @@ def api_bt():
     return jsonify(total=bt_stats(allt, per), per=per, symbols=per_sym, trades=allt[-150:], curve=[round(sum(t["R"] for t in allt[:i + 1]) * per) for i in range(len(allt))], first=allt[0]["date"] if allt else None, last=allt[-1]["date"] if allt else None)
 
 
+@app.route("/api/breadth")
+def api_breadth():
+    """Advances / Declines / Unchanged for every NSE index, from NSE's allIndices (official index breadth)."""
+    if _cache.get("br") and time.time() - _cache["br"][0] < 25: return jsonify(_cache["br"][1])
+    try: j = nse("allIndices")
+    except Exception as e: return jsonify(error=str(e))
+    num = lambda v: int(float(v or 0))
+    items = [dict(name=d["index"], key=d.get("key", ""), a=num(d.get("advances")), d=num(d.get("declines")), u=num(d.get("unchanged")), pc=d.get("percentChange"), last=d.get("last"))
+             for d in j["data"] if d.get("advances") is not None and (num(d.get("advances")) + num(d.get("declines")) + num(d.get("unchanged"))) > 0]
+    out = dict(items=items, ts=j.get("timestamp"), checked=datetime.now(timezone(timedelta(hours=5.5))).strftime("%H:%M:%S IST"))
+    _cache["br"] = (time.time(), out)
+    return jsonify(out)
+
+
 @app.route("/api/scan")
 def api():
     cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1))
@@ -514,6 +528,8 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <li><b>Risk gate:</b> stop on the right side, loss ≤ your risk %, reward:risk ≥ 1:2, within cash, inside the entry window. Max 2 trades a day: take only the top 2.</li>
 <li><b>Scanner setups:</b> 20-day closing-high breakout / closing-low breakdown, reclaimed or lost 20-DMA.</li>
 <li>US-only parts (SEC filings, Congress trades, Alpaca broker) are not used. This app never places orders.</li></ul></details>
+<h2>Market Breadth: Advances &amp; Declines (live) <span id="brst" class="mu" style="font-size:12px"></span></h2>
+<p class="mu">NSE index breadth, refreshed every 1 min. Shows now vs the previous reading and the change. <span id="brc"></span></p><div id="br"></div>
 <h2>Moneycontrol Live News <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
@@ -583,6 +599,25 @@ async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
   <div class="tw"><table><tr><th>Symbol</th><th>Days</th><th>Trades</th><th>Win %</th><th>Avg R</th><th>Total R</th><th>P&amp;L ₹</th><th>Max DD R</th></tr>${d.symbols.map(s=>s.error?`<tr><td>${s.name}</td><td colspan="7" class="r">${s.error}</td></tr>`:`<tr><td><b>${s.name}</b></td><td>${s.days}</td><td>${s.n}</td><td>${s.win??'-'}</td><td class="${cl(s.avg||0)}">${s.avg??'-'}</td><td class="${cl(s.total||0)}">${s.total??'-'}</td><td class="${cl(s.pnl||0)}">${(s.pnl||0).toLocaleString('en-IN')}</td><td>${s.dd??'-'}</td></tr>`).join('')}</table></div>
   <details><summary><b>All trades (latest ${d.trades.length})</b></summary><div class="tw"><table><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry time</th><th>Entry</th><th>SL</th><th>Result</th><th>R</th></tr>${[...d.trades].reverse().map(t=>`<tr><td>${t.date}</td><td>${t.symbol}</td><td class="${t.side=='BUY'?'g':'r'}">${t.side}</td><td>${t.time}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.why}</td><td class="${cl(t.R)}"><b>${t.R}</b></td></tr>`).join('')}</table></div></details>`
  }catch(e){$('#btst').textContent='Error: '+e}}
+const KEY=['NIFTY TOTAL MARKET','NIFTY 500','NIFTY 50','NIFTY BANK','NIFTY MIDCAP 100','NIFTY SMALLCAP 100'],BK='breadth_'+new Date().toISOString().slice(0,10);
+let BH={},bm={},bnx=0;try{BH=JSON.parse(localStorage.getItem(BK)||'{}');for(const k in BH){const h=BH[k],n=h.length;bm[k]={cur:h[n-1]&&{ts:h[n-1][0],a:h[n-1][1],d:h[n-1][2],u:h[n-1][3]},prev:n>1?{ts:h[n-2][0],a:h[n-2][1],d:h[n-2][2],u:h[n-2][3]}:null}}}catch(e){BH={};bm={}}
+const f=n=>n.toLocaleString('en-IN'),dl=(n,bad)=>n==null?'<span class="mu">first reading</span>':n==0?'<span class="mu">±0</span>':`<span class="${(n>0)!=!!bad?'g':'r'}">${n>0?'▲ +'+f(n):'▼ '+f(-n)}</span>`;
+const lab=r=>r>=2?['Strongly Bullish','var(--g)']:r>=1.2?['Bullish','var(--g)']:r>=.8?['Neutral','var(--y)']:r>=.5?['Bearish','var(--r)']:['Strongly Bearish','var(--r)'];
+async function loadBr(){try{const d=await(await fetch('/api/breadth')).json();if(d.error){$('#brst').textContent='· '+d.error;return}
+ d.items.forEach(x=>{const n={ts:d.ts,a:x.a,d:x.d,u:x.u},o=bm[x.name];if(!o)bm[x.name]={cur:n,prev:null};else{if(o.cur.ts!=n.ts)o.prev=o.cur;o.cur=n}
+  if(KEY.includes(x.name)){const h=BH[x.name]=BH[x.name]||[];if(!h.length||h[h.length-1][0]!=d.ts){h.push([d.ts,x.a,x.d,x.u]);if(h.length>500)h.shift()}}});
+ try{localStorage.setItem(BK,JSON.stringify(BH))}catch(e){}
+ const main=d.items.find(x=>x.name==KEY[0])||d.items.find(x=>x.name==KEY[1])||d.items[0],m=bm[main.name],p=m.prev,r=main.d?main.a/main.d:main.a,[lb,lc]=lab(r),h=BH[main.name]||[],f0=h[0];
+ const W=600,Hh=120,mx=Math.max(1,...h.map(z=>Math.max(z[1],z[2]))),ln=i=>h.map((z,k)=>`${(k/Math.max(1,h.length-1))*W},${Hh-6-z[i]/mx*(Hh-12)}`).join(' ');
+ $('#br').innerHTML=`<div class="box"><b style="font-size:16px">${main.name}</b> <span class="pill" style="background:${lc}">${lb}</span> <span class="mu">NSE data time: ${d.ts||'-'}</span>
+ <div class="lv"><div>Advances now<b class="g">${f(main.a)}</b>${dl(p&&main.a-p.a)}<br>last: ${p?f(p.a):'-'}</div><div>Declines now<b class="r">${f(main.d)}</b>${dl(p&&main.d-p.d,1)}<br>last: ${p?f(p.d):'-'}</div>
+ <div>Unchanged<b>${f(main.u)}</b>${dl(p&&main.u-p.u)}<br>last: ${p?f(p.u):'-'}</div><div>A/D ratio<b style="color:${lc}">${r.toFixed(2)}</b>${p&&p.d?'last: '+(p.a/p.d).toFixed(2):''}</div>
+ <div>Since first reading today<b style="font-size:13px">${f0?`Adv ${main.a-f0[1]>=0?'+':''}${f(main.a-f0[1])} · Dec ${main.d-f0[2]>=0?'+':''}${f(main.d-f0[2])}`:'-'}</b>${f0?'was '+f(f0[1])+' / '+f(f0[2]):''}</div></div>
+ ${h.length>1?`<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:140px"><polyline fill="none" stroke="#16a34a" stroke-width="2" points="${ln(1)}"/><polyline fill="none" stroke="#dc2626" stroke-width="2" points="${ln(2)}"/></svg><div class="mu" style="text-align:center">Today: <span class="g">Advances</span> vs <span class="r">Declines</span> (${h.length} readings)</div>`:'<p class="mu">Chart banta jail jashi nave readings yetil (page ughada thev).</p>'}</div>
+ <details open><summary><b>All indices breadth</b></summary><div class="tw"><table><tr><th>Index</th><th>Adv</th><th>Dec</th><th>Unch</th><th>A/D</th><th>Δ Adv vs last</th><th>Δ Dec vs last</th><th>Index %</th></tr>${d.items.filter(x=>KEY.includes(x.name)||x.key=='SECTORAL INDICES').map(x=>{const q=bm[x.name].prev;return `<tr><td><b>${x.name}</b></td><td class="g">${x.a}</td><td class="r">${x.d}</td><td>${x.u}</td><td>${x.d?(x.a/x.d).toFixed(2):'-'}</td><td>${dl(q&&x.a-q.a)}</td><td>${dl(q&&x.d-q.d,1)}</td><td class="${cl(x.pc)}">${x.pc}%</td></tr>`}).join('')}</table></div></details>`;
+ $('#brst').textContent='· last checked '+d.checked;bnx=Date.now()+60000}catch(e){$('#brst').textContent='· error'}}
+setInterval(()=>{const s=Math.max(0,Math.round((bnx-Date.now())/1000));$('#brc').textContent='Next check in '+s+'s'},1000);
+loadBr();setInterval(loadBr,60000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
