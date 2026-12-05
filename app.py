@@ -529,7 +529,7 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <li><b>Scanner setups:</b> 20-day closing-high breakout / closing-low breakdown, reclaimed or lost 20-DMA.</li>
 <li>US-only parts (SEC filings, Congress trades, Alpaca broker) are not used. This app never places orders.</li></ul></details>
 <h2>Market Breadth: Advances &amp; Declines (live) <span id="brst" class="mu" style="font-size:12px"></span></h2>
-<p class="mu">NSE index breadth, refreshed every 1 min. Shows now vs the previous reading and the change. <span id="brc"></span></p><div id="br"></div>
+<p class="mu">NSE index breadth, refreshed every 1 min. Shows now vs the previous reading and the change. <span id="brc"></span></p><div class="mu" style="margin:6px 0">Chart index: <select id="brsel" onchange="BSEL=this.value;loadBr()"><option>NIFTY TOTAL MARKET</option><option>NIFTY 500</option><option>NIFTY 50</option><option>NIFTY BANK</option><option>NIFTY MIDCAP 100</option><option>NIFTY SMALLCAP 100</option></select></div><div id="br"></div>
 <h2>Moneycontrol Live News <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
@@ -600,20 +600,35 @@ async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
   <details><summary><b>All trades (latest ${d.trades.length})</b></summary><div class="tw"><table><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry time</th><th>Entry</th><th>SL</th><th>Result</th><th>R</th></tr>${[...d.trades].reverse().map(t=>`<tr><td>${t.date}</td><td>${t.symbol}</td><td class="${t.side=='BUY'?'g':'r'}">${t.side}</td><td>${t.time}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.why}</td><td class="${cl(t.R)}"><b>${t.R}</b></td></tr>`).join('')}</table></div></details>`
  }catch(e){$('#btst').textContent='Error: '+e}}
 const KEY=['NIFTY TOTAL MARKET','NIFTY 500','NIFTY 50','NIFTY BANK','NIFTY MIDCAP 100','NIFTY SMALLCAP 100'],BK='breadth_'+new Date().toISOString().slice(0,10);
-let BH={},bm={},bnx=0;try{BH=JSON.parse(localStorage.getItem(BK)||'{}');for(const k in BH){const h=BH[k],n=h.length;bm[k]={cur:h[n-1]&&{ts:h[n-1][0],a:h[n-1][1],d:h[n-1][2],u:h[n-1][3]},prev:n>1?{ts:h[n-2][0],a:h[n-2][1],d:h[n-2][2],u:h[n-2][3]}:null}}}catch(e){BH={};bm={}}
+let BH={},bm={},bnx=0,BSEL=KEY[0];try{BH=JSON.parse(localStorage.getItem(BK)||'{}');for(const k in BH){const h=BH[k],n=h.length;bm[k]={cur:h[n-1]&&{ts:h[n-1][0],a:h[n-1][1],d:h[n-1][2],u:h[n-1][3]},prev:n>1?{ts:h[n-2][0],a:h[n-2][1],d:h[n-2][2],u:h[n-2][3]}:null}}}catch(e){BH={};bm={}}
 const f=n=>n.toLocaleString('en-IN'),dl=(n,bad)=>n==null?'<span class="mu">first reading</span>':n==0?'<span class="mu">±0</span>':`<span class="${(n>0)!=!!bad?'g':'r'}">${n>0?'▲ +'+f(n):'▼ '+f(-n)}</span>`;
 const lab=r=>r>=2?['Strongly Bullish','var(--g)']:r>=1.2?['Bullish','var(--g)']:r>=.8?['Neutral','var(--y)']:r>=.5?['Bearish','var(--r)']:['Strongly Bearish','var(--r)'];
+const clk=()=>new Date().toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit',timeZone:'Asia/Kolkata'}),sg=n=>n>=0?'▲ +'+n:'▼ '+(-n);
+function brChart(h){if(h.length<2)return '<p class="mu">Chart banta jail: pratyek minutala navin reading yeil (page ughada thev).</p>';
+ const W=680,Hc=230,L=48,R=44,T=14,B=26,pw=W-L-R,ph=Hc-T-B,A=h.map(z=>z[1]),D=h.map(z=>z[2]),lo=Math.min(...A,...D),hi=Math.max(...A,...D),pad=Math.max(1,(hi-lo)*.12),y0=lo-pad,y1=hi+pad,
+ X=i=>L+i/(h.length-1)*pw,Y=v=>T+(1-(v-y0)/(y1-y0))*ph,tm=z=>z[4]||String(z[0]).slice(-8,-3),n=h.length-1;
+ const path=a=>a.map((v,i)=>`${i?'L':'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join('');
+ let g='';for(let k=0;k<=4;k++){const v=y0+(y1-y0)*k/4;g+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e2e8f0"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end" font-size="11" fill="#64748b">${Math.round(v)}</text>`}
+ const xs=[0,Math.floor(n/2),n].filter((v,i,a)=>a.indexOf(v)==i).map(i=>`<text x="${X(i)}" y="${Hc-8}" text-anchor="middle" font-size="11" fill="#64748b">${tm(h[i])}</text>`).join('');
+ const dots=(a,c,nm)=>a.map((v,i)=>`<circle cx="${X(i)}" cy="${Y(v)}" r="${i==n?4:2.5}" fill="${c}"><title>${tm(h[i])} · ${nm} ${v}${i?' ('+(v-a[i-1]>=0?'+':'')+(v-a[i-1])+' vs prev)':''}</title></circle>`).join('');
+ const bh=70,mid=bh/2,mx=Math.max(1,...h.slice(1).map((z,i)=>Math.max(Math.abs(z[1]-h[i][1]),Math.abs(z[2]-h[i][2])))),bw=Math.max(2,Math.min(10,pw/h.length/2.4));
+ const bar=(dv,x,c,nm,z)=>`<rect x="${x}" y="${dv>=0?mid-dv/mx*(mid-4):mid}" width="${bw}" height="${Math.max(.5,Math.abs(dv)/mx*(mid-4))}" fill="${c}"><title>${tm(z)} ${nm} ${dv>=0?'+':''}${dv}</title></rect>`;
+ const bars=h.slice(1).map((z,i)=>bar(z[1]-h[i][1],X(i+1)-bw-.5,'#16a34a','Advances',z)+bar(z[2]-h[i][2],X(i+1)+.5,'#dc2626','Declines',z)).join('');
+ return `<svg viewBox="0 0 ${W} ${Hc}" style="width:100%;max-height:260px">${g}<path d="${path(A)}" fill="none" stroke="#16a34a" stroke-width="2.2"/><path d="${path(D)}" fill="none" stroke="#dc2626" stroke-width="2.2"/>${dots(A,'#16a34a','Advances')}${dots(D,'#dc2626','Declines')}
+ <text x="${W-R+6}" y="${Y(A[n])+4}" font-size="12" font-weight="700" fill="#16a34a">${A[n]}</text><text x="${W-R+6}" y="${Y(D[n])+4}" font-size="12" font-weight="700" fill="#dc2626">${D[n]}</text>${xs}</svg>
+ <div class="mu" style="text-align:center"><b class="g">Advances</b> ${sg(A[n]-A[0])} · <b class="r">Declines</b> ${sg(D[n]-D[0])} since ${tm(h[0])} · ${h.length} readings (1 min)</div>
+ <svg viewBox="0 0 ${W} ${bh}" style="width:100%;max-height:90px"><line x1="${L}" x2="${W-R}" y1="${mid}" y2="${mid}" stroke="#94a3b8"/>${bars}</svg><div class="mu" style="text-align:center">Change vs previous reading: <span class="g">green = Advances</span>, <span class="r">red = Declines</span></div>`}
 async function loadBr(){try{const d=await(await fetch('/api/breadth')).json();if(d.error){$('#brst').textContent='· '+d.error;return}
  d.items.forEach(x=>{const n={ts:d.ts,a:x.a,d:x.d,u:x.u},o=bm[x.name];if(!o)bm[x.name]={cur:n,prev:null};else{if(o.cur.ts!=n.ts)o.prev=o.cur;o.cur=n}
-  if(KEY.includes(x.name)){const h=BH[x.name]=BH[x.name]||[];if(!h.length||h[h.length-1][0]!=d.ts){h.push([d.ts,x.a,x.d,x.u]);if(h.length>500)h.shift()}}});
+  if(KEY.includes(x.name)){const h=BH[x.name]=BH[x.name]||[];if(!h.length||h[h.length-1][0]!=d.ts){h.push([d.ts,x.a,x.d,x.u,clk()]);if(h.length>500)h.shift()}}});
  try{localStorage.setItem(BK,JSON.stringify(BH))}catch(e){}
- const main=d.items.find(x=>x.name==KEY[0])||d.items.find(x=>x.name==KEY[1])||d.items[0],m=bm[main.name],p=m.prev,r=main.d?main.a/main.d:main.a,[lb,lc]=lab(r),h=BH[main.name]||[],f0=h[0];
+ const main=d.items.find(x=>x.name==BSEL)||d.items.find(x=>x.name==KEY[1])||d.items[0],m=bm[main.name],p=m.prev,r=main.d?main.a/main.d:main.a,[lb,lc]=lab(r),h=BH[main.name]||[],f0=h[0];
  const W=600,Hh=120,mx=Math.max(1,...h.map(z=>Math.max(z[1],z[2]))),ln=i=>h.map((z,k)=>`${(k/Math.max(1,h.length-1))*W},${Hh-6-z[i]/mx*(Hh-12)}`).join(' ');
  $('#br').innerHTML=`<div class="box"><b style="font-size:16px">${main.name}</b> <span class="pill" style="background:${lc}">${lb}</span> <span class="mu">NSE data time: ${d.ts||'-'}</span>
  <div class="lv"><div>Advances now<b class="g">${f(main.a)}</b>${dl(p&&main.a-p.a)}<br>last: ${p?f(p.a):'-'}</div><div>Declines now<b class="r">${f(main.d)}</b>${dl(p&&main.d-p.d,1)}<br>last: ${p?f(p.d):'-'}</div>
  <div>Unchanged<b>${f(main.u)}</b>${dl(p&&main.u-p.u)}<br>last: ${p?f(p.u):'-'}</div><div>A/D ratio<b style="color:${lc}">${r.toFixed(2)}</b>${p&&p.d?'last: '+(p.a/p.d).toFixed(2):''}</div>
  <div>Since first reading today<b style="font-size:13px">${f0?`Adv ${main.a-f0[1]>=0?'+':''}${f(main.a-f0[1])} · Dec ${main.d-f0[2]>=0?'+':''}${f(main.d-f0[2])}`:'-'}</b>${f0?'was '+f(f0[1])+' / '+f(f0[2]):''}</div></div>
- ${h.length>1?`<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:140px"><polyline fill="none" stroke="#16a34a" stroke-width="2" points="${ln(1)}"/><polyline fill="none" stroke="#dc2626" stroke-width="2" points="${ln(2)}"/></svg><div class="mu" style="text-align:center">Today: <span class="g">Advances</span> vs <span class="r">Declines</span> (${h.length} readings)</div>`:'<p class="mu">Chart banta jail jashi nave readings yetil (page ughada thev).</p>'}</div>
+ ${brChart(h)}</div>
  <details open><summary><b>All indices breadth</b></summary><div class="tw"><table><tr><th>Index</th><th>Adv</th><th>Dec</th><th>Unch</th><th>A/D</th><th>Δ Adv vs last</th><th>Δ Dec vs last</th><th>Index %</th></tr>${d.items.filter(x=>KEY.includes(x.name)||x.key=='SECTORAL INDICES').map(x=>{const q=bm[x.name].prev;return `<tr><td><b>${x.name}</b></td><td class="g">${x.a}</td><td class="r">${x.d}</td><td>${x.u}</td><td>${x.d?(x.a/x.d).toFixed(2):'-'}</td><td>${dl(q&&x.a-q.a)}</td><td>${dl(q&&x.d-q.d,1)}</td><td class="${cl(x.pc)}">${x.pc}%</td></tr>`}).join('')}</table></div></details>`;
  $('#brst').textContent='· last checked '+d.checked;bnx=Date.now()+60000}catch(e){$('#brst').textContent='· error'}}
 setInterval(()=>{const s=Math.max(0,Math.round((bnx-Date.now())/1000));$('#brc').textContent='Next check in '+s+'s'},1000);
