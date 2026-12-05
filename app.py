@@ -389,6 +389,83 @@ def api_comm():
     return jsonify(d)
 
 
+def ybars_days(ys):
+    j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(ys) + "?interval=5m&range=60d", headers=H, timeout=20).json()["chart"]["result"][0]
+    off, q, days = j["meta"].get("gmtoffset", 19800), j["indicators"]["quote"][0], {}
+    for t, h, l, c in zip(j["timestamp"], q["high"], q["low"], q["close"]):
+        if None in (h, l, c): continue
+        days.setdefault((t + off) // 86400, []).append(dict(m=((t + off) % 86400) // 60, h=h, l=l, c=c))
+    return days
+
+
+def sim_day(bars, sides, cost):
+    """ORB rules: first closed 5-min bar beyond the 09:15-09:30 range (09:30-14:30), stop = range midpoint, book 50% at 1.5R and move SL to entry, rest to 3R, flat by 15:15."""
+    rb = [b for b in bars if 555 <= b["m"] < 570]
+    if len(rb) < 3: return None
+    orh, orl = max(b["h"] for b in rb), min(b["l"] for b in rb); mid = (orh + orl) / 2
+    for i, b in enumerate(bars):
+        if b["m"] < 570 or b["m"] > 870: continue
+        sd = "BUY" if b["c"] > orh else "SHORT" if b["c"] < orl else None
+        if not sd: continue
+        if sd not in sides: return None
+        d, entry = (1 if sd == "BUY" else -1), b["c"]
+        sl = mid if abs(mid - entry) >= entry * 0.002 else entry - d * entry * 0.002
+        risk = abs(entry - sl); t1, t3 = entry + d * 1.5 * risk, entry + d * 3 * risk
+        half, R, why = False, None, ""
+        for x in bars[i + 1:]:
+            if x["m"] > 910: break
+            hs, h1, h3 = (x["l"] <= sl, x["h"] >= t1, x["h"] >= t3) if d == 1 else (x["h"] >= sl, x["l"] <= t1, x["l"] <= t3)
+            if not half:
+                if hs: R, why = -1, "Stop hit"; break
+                if h1:
+                    half, sl = True, entry
+                    if h3: R, why = 2.25, "T3 hit"; break
+            else:
+                if hs: R, why = 0.75, "T1 then SL at entry"; break
+                if h3: R, why = 2.25, "T3 hit"; break
+        if R is None:
+            late = [x for x in bars[i + 1:] if x["m"] <= 910]
+            rc = ((late[-1]["c"] if late else entry) - entry) * d / risk
+            R, why = (0.75 + 0.5 * rc if half else rc), "Time exit 15:15"
+        e = b["m"] + 5
+        return dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", entry=round(entry, 2), sl=round(mid, 2), why=why, R=round(R - entry * cost / 100 / risk, 2))
+    return None
+
+
+def bt_stats(trs, per):
+    if not trs: return dict(n=0)
+    rs, cum, pk, dd = [t["R"] for t in trs], 0, 0, 0
+    for r in rs:
+        cum += r; pk = max(pk, cum); dd = max(dd, pk - cum)
+    gl = abs(sum(r for r in rs if r < 0))
+    return dict(n=len(rs), win=round(100 * sum(r > 0 for r in rs) / len(rs), 1), avg=round(sum(rs) / len(rs), 2), total=round(sum(rs), 2),
+                pf=round(sum(r for r in rs if r > 0) / gl, 2) if gl else None, dd=round(dd, 2), pnl=round(sum(rs) * per), ddr=round(dd * per))
+
+
+def bt_one(a):
+    name, ys, sides, cost = a
+    try: days = ybars_days(ys)
+    except Exception as e: return dict(name=name, error=str(e)), []
+    trs = []
+    for dk in sorted(days):
+        t = sim_day(days[dk], sides, cost)
+        if t: trs.append(dict(t, symbol=name, ts=dk, date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y")))
+    return dict(name=name, days=len(days)), trs
+
+
+@app.route("/api/backtest")
+def api_bt():
+    al = {"NIFTY": "^NSEI", "NIFTY50": "^NSEI", "SENSEX": "^BSESN", "BANKNIFTY": "^NSEBANK"}
+    syms = [x for x in re.split(r"[,\s]+", request.args.get("symbols", "NIFTY,SENSEX,BANKNIFTY").upper()) if re.fullmatch(r"[A-Z0-9&\-]{1,20}", x)][:10]
+    sd = request.args.get("side", "both"); sides = ("BUY", "SHORT") if sd == "both" else (sd.upper(),)
+    cost = float(request.args.get("cost", 0.05)); cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1)); per = cap * rk / 100
+    if not syms: return jsonify(error="Symbol dya (jase NIFTY, SENSEX, TATASTEEL)")
+    with ThreadPoolExecutor(5) as ex: res = list(ex.map(bt_one, [(s, al.get(s, s + ".NS"), sides, cost) for s in syms]))
+    allt = sorted([t for _, ts in res for t in ts], key=lambda t: (t["ts"], t["time"]))
+    per_sym = [dict(m, **bt_stats(ts, per)) for m, ts in res]
+    return jsonify(total=bt_stats(allt, per), per=per, symbols=per_sym, trades=allt[-150:], curve=[round(sum(t["R"] for t in allt[:i + 1]) * per) for i in range(len(allt))], first=allt[0]["date"] if allt else None, last=allt[-1]["date"] if allt else None)
+
+
 @app.route("/api/scan")
 def api():
     cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1))
@@ -444,6 +521,10 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <h2>Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
 <p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
+<h2>Backtest: ORB method on past data <span id="btst" class="mu" style="font-size:12px"></span></h2>
+<div class="box">Symbols <input id="btsym" value="NIFTY,SENSEX,BANKNIFTY" style="width:280px"> Side <select id="btside"><option value="both">Both</option><option value="buy">Buy only</option><option value="short">Short only</option></select>
+ Cost % <input id="btcost" type="number" step="0.01" value="0.05" style="width:70px"> <button onclick="runBT()">Run backtest</button>
+ <p class="mu">Uses your Capital and Risk % above. Rules: 15-min range, first closed 5-min bar beyond it (09:30-14:30), SL = range midpoint, 50% booked at 1.5R then SL to entry, rest at 3R, exit by 15:15. Stop is assumed hit first if stop and target fall in the same bar. Free data covers only the last ~60 days, so the sample is small. Past results do not predict the future.</p><div id="bt"></div></div>
 <div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
 <div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
 <h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
@@ -491,6 +572,17 @@ async function loadIdx(){try{const d=await(await fetch('/api/indices')).json();
  $('#ixst').textContent='· last checked '+d.checked;ixn=Date.now()+60000}catch(e){$('#ixst').textContent='· error'}}
 setInterval(()=>{const s=Math.max(0,Math.round((ixn-Date.now())/1000));$('#ixc').textContent='Next check in '+s+'s'},1000);
 loadIdx();setInterval(loadIdx,60000);
+async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
+ try{const d=await(await fetch(`/api/backtest?symbols=${encodeURIComponent($('#btsym').value)}&side=${$('#btside').value}&cost=${$('#btcost').value}&capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
+  if(d.error){$('#btst').textContent=d.error;return}
+  const T=d.total;if(!T.n){$('#btst').textContent='No trades found in the data (Yahoo gives ~60 days).';$('#bt').innerHTML='';return}
+  $('#btst').textContent=`${d.first} to ${d.last}`;const c=d.curve,mn=Math.min(0,...c),mx=Math.max(0,...c),W=600,Hh=130,y=v=>Hh-8-(v-mn)/((mx-mn)||1)*(Hh-16);
+  const pts=c.map((v,i)=>`${(i/Math.max(1,c.length-1))*W},${y(v)}`).join(' ');
+  $('#bt').innerHTML=`<div class="lv"><div>Trades<b>${T.n}</b></div><div>Win rate<b>${T.win}%</b></div><div>Avg R / trade<b class="${cl(T.avg)}">${T.avg}</b></div><div>Total R<b class="${cl(T.total)}">${T.total}</b></div><div>P&amp;L (₹, at your risk %)<b class="${cl(T.pnl)}">${T.pnl.toLocaleString('en-IN')}</b></div><div>Profit factor<b>${T.pf??'-'}</b></div><div>Max drawdown<b class="r">${T.dd}R (₹${T.ddr.toLocaleString('en-IN')})</b></div></div>
+  <svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:150px"><line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="#cbd5e1" stroke-dasharray="4"/><polyline fill="none" stroke="${c[c.length-1]>=0?'#16a34a':'#dc2626'}" stroke-width="2" points="${pts}"/></svg><div class="mu" style="text-align:center">Equity curve (₹), all trades in date order</div>
+  <div class="tw"><table><tr><th>Symbol</th><th>Days</th><th>Trades</th><th>Win %</th><th>Avg R</th><th>Total R</th><th>P&amp;L ₹</th><th>Max DD R</th></tr>${d.symbols.map(s=>s.error?`<tr><td>${s.name}</td><td colspan="7" class="r">${s.error}</td></tr>`:`<tr><td><b>${s.name}</b></td><td>${s.days}</td><td>${s.n}</td><td>${s.win??'-'}</td><td class="${cl(s.avg||0)}">${s.avg??'-'}</td><td class="${cl(s.total||0)}">${s.total??'-'}</td><td class="${cl(s.pnl||0)}">${(s.pnl||0).toLocaleString('en-IN')}</td><td>${s.dd??'-'}</td></tr>`).join('')}</table></div>
+  <details><summary><b>All trades (latest ${d.trades.length})</b></summary><div class="tw"><table><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry time</th><th>Entry</th><th>SL</th><th>Result</th><th>R</th></tr>${[...d.trades].reverse().map(t=>`<tr><td>${t.date}</td><td>${t.symbol}</td><td class="${t.side=='BUY'?'g':'r'}">${t.side}</td><td>${t.time}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.why}</td><td class="${cl(t.R)}"><b>${t.R}</b></td></tr>`).join('')}</table></div></details>`
+ }catch(e){$('#btst').textContent='Error: '+e}}
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
