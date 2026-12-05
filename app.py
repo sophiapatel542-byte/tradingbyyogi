@@ -80,7 +80,7 @@ def hist(sym):
         rows = [r for r in sorted(rows, key=lambda r: r["CH_TIMESTAMP"]) if r["CH_TIMESTAMP"] < t.strftime("%Y-%m-%d")]
         v = [r["CH_TOT_TRADED_QTY"] for r in rows[-20:]]
         l = rows[-1]; H, L, C = l["CH_TRADE_HIGH_PRICE"], l["CH_TRADE_LOW_PRICE"], l["CH_CLOSING_PRICE"]; p = (H + L + C) / 3
-        return dict(avg=sum(v) / len(v), piv=dict(s2=tick(p - (H - L)), s1=tick(2 * p - H), p=tick(p), r1=tick(2 * p - L), r2=tick(p + (H - L))))
+        return dict(cl=[r["CH_CLOSING_PRICE"] for r in rows[-21:]], avg=sum(v) / len(v), piv=dict(s2=tick(p - (H - L)), s1=tick(2 * p - H), p=tick(p), r1=tick(2 * p - L), r2=tick(p + (H - L))))
     except Exception:
         return None
 
@@ -103,37 +103,100 @@ def options(sym, idx=False):
         return None
 
 
+def ybars(ys):
+    j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(ys) + "?interval=5m&range=1d", headers=H, timeout=8).json()["chart"]["result"][0]
+    off, q = j["meta"].get("gmtoffset", 19800), j["indicators"]["quote"][0]
+    return [dict(t=t, m=((t + off) % 86400) // 60, h=h, l=l, c=c, v=v or 0) for t, h, l, c, v in zip(j["timestamp"], q["high"], q["low"], q["close"], q["volume"]) if None not in (h, l, c)]
+
+
+def ist():
+    n = datetime.now(timezone(timedelta(hours=5.5)))
+    m = n.hour * 60 + n.minute
+    return time.time(), m, n.weekday() < 5 and 555 <= m <= 930
+
+
+def orb(bars, now, nowm, open_):
+    """day-trader-skill 'trader-entry': 15-min opening range (09:15-09:30); trigger = first CLOSED 5-min bar closing beyond it (wick is not a trigger)."""
+    rb = [b for b in bars if 555 <= b["m"] < 570]
+    if len(rb) < 3: return None
+    orh, orl, trig = max(b["h"] for b in rb), min(b["l"] for b in rb), None
+    for b in bars:
+        if b["m"] < 570 or b["m"] > 870 or b["t"] + 300 > now: continue
+        sd = "BUY" if b["c"] > orh else "SHORT" if b["c"] < orl else None
+        if sd:
+            e = b["m"] + 5
+            trig = dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", price=round(b["c"], 2), late=bool(open_ and now - (b["t"] + 300) > 600)); break
+    return dict(orh=round(orh, 2), orl=round(orl, 2), mid=round((orh + orl) / 2, 2), last=round(bars[-1]["c"], 2), trig=trig, expired=bool(not trig and nowm > 870))
+
+
+def make_plan(o, side, ltp, vwap, capital, risk_pct, nowm, open_):
+    """'trader-exit' + 'trader-risk': stop = opening-range midpoint, targets by R, then the risk gate."""
+    short = side == "SHORT"; d = -1 if short else 1
+    t = o and o["trig"] and o["trig"]["side"] == side and o["trig"]
+    if o: entry, stop, rule = (t["price"] if t else (o["orl"] if short else o["orh"])), o["mid"], "Opening-range midpoint"
+    else: entry, rule, stop = ltp, "VWAP", (min(max(vwap, ltp * 1.004) * 1.0005, ltp * 1.012) if short else max(min(vwap, ltp * 0.996) * 0.9995, ltp * 0.988))
+    if abs(stop - entry) < entry * 0.002: stop = entry - d * entry * 0.002
+    risk = abs(stop - entry)
+    qty = min(int(capital * risk_pct / 100 / risk), int(capital / entry)) if risk else 0
+    gate = [("Stop on correct side", True), (f"Loss ≤ ₹{int(capital * risk_pct / 100)}", qty > 0), ("Reward:risk ≥ 1:2", True), ("Within cash", qty * entry <= capital),
+            ("Window 09:30-14:30", bool(open_ and 570 <= nowm <= 870))]
+    return dict(entry=tick(entry), sl=tick(stop), targets=[tick(entry + d * risk * m) for m in (1.5, 2, 3)], qty=qty, risk=round(risk, 2), rule=rule, gate=gate)
+
+
 def analyse(s, sec_name, sec_pc, short, capital, risk_pct):
     sym, ltp = s["symbol"], s["lastPrice"]
     q = nse("quote-equity", symbol=sym)
     vwap = q["priceInfo"].get("vwap") or ltp
     name = q.get("info", {}).get("companyName", sym)
-    orh = orl = None; orb_ready = False
-    try:
-        j = nse("chart-databyindex", index=sym + "EQN")
-        g = j.get("grapthData") or j.get("graphData") or []
-        if g:
-            t0 = g[0][0]; pts = [p[1] for p in g if p[0] <= t0 + 15 * 60000]
-            orh, orl = max(pts), min(pts); orb_ready = g[-1][0] - t0 > 15 * 60000
-    except Exception:
-        pass
+    side = "SHORT" if short else "BUY"; now, nowm, open_ = ist()
+    try: o = orb(ybars(sym + ".NS"), now, nowm, open_)
+    except Exception: o = None
+    t = o and o["trig"] and o["trig"]["side"] == side and o["trig"]
+    st = "NO DATA" if not o else "TRIGGERED" if t else "OPPOSITE BREAK" if o["trig"] else "EXPIRED" if o["expired"] else "WAITING"
     A = ltp < vwap if short else ltp > vwap
-    B = bool(orb_ready and (ltp < orl if short else ltp > orh))
-    C = (sec_pc < -0.3) if short else (sec_pc > 0.3)
-    sl = min(max(vwap, ltp * 1.004) * 1.0005, ltp * 1.012) if short else max(min(vwap, ltp * 0.996) * 0.9995, ltp * 0.988)
-    risk = abs(sl - ltp); d = -1 if short else 1
-    tg = [tick(ltp + d * risk * m) for m in (1.5, 2, 3)]
-    qty = int(capital * risk_pct / 100 / risk) if risk else 0
+    B = bool(t); C = (sec_pc < -0.3) if short else (sec_pc > 0.3)
+    pl = make_plan(o, side, ltp, vwap, capital, risk_pct, nowm, open_)
     items, ns = news(name); N = (ns * (-1 if short else 1)) >= 0
     hv = hist(sym) or {}; vr = round(s.get("totalTradedVolume", 0) / hv["avg"], 2) if hv.get("avg") else None
     V = bool(vr and vr >= 1.0)
     op = options(sym); O = bool(op and op["signal"] == (-1 if short else 1))
-    score = A + B + C + V + O + N
+    cl, setups = hv.get("cl") or [], []
+    if len(cl) >= 20:  # 'trader-scanner' daily setups
+        ma = sum(cl[-20:]) / 20
+        if ltp > max(cl[-20:]): setups.append("20-day closing-high breakout")
+        if ltp < min(cl[-20:]): setups.append("20-day closing-low breakdown")
+        if cl[-1] < ma <= ltp: setups.append("Reclaimed 20-DMA")
+        if cl[-1] > ma >= ltp: setups.append("Lost 20-DMA")
+    S2 = any(x in (("20-day closing-low breakdown", "Lost 20-DMA") if short else ("20-day closing-high breakout", "Reclaimed 20-DMA")) for x in setups)
+    score = A + B + C + V + O + N + S2
     v = ("SHORT NOW" if short else "BUY NOW") if (A and B and score >= 5) else "WAIT FOR TRIGGER" if score >= 4 else "AVOID"
-    return dict(symbol=sym, name=name, sector=sec_name, side="SHORT" if short else "BUY", ltp=ltp, pchange=s["pChange"],
-                volume=s.get("totalTradedVolume"), vwap=round(vwap, 2), orh=orh, orl=orl, orb_ready=orb_ready, A=A, B=B, C=C, V=V, O=O, N=N,
-                vr=vr, op=op, piv=hv.get("piv"), score=score, entry=tick(ltp), sl=tick(sl), targets=tg, qty=qty,
-                risk_per_share=round(risk, 2), news=items, news_score=ns, verdict=v)
+    if v.endswith("NOW") and t["late"]: v = "LATE (wait pullback)"
+    if v.endswith("NOW") and not all(g[1] for g in pl["gate"]): v = "BLOCKED BY RISK GATE"
+    return dict(symbol=sym, name=name, sector=sec_name, side=side, ltp=ltp, pchange=s["pChange"], volume=s.get("totalTradedVolume"), vwap=round(vwap, 2),
+                orh=o and o["orh"], orl=o and o["orl"], mid=o and o["mid"], orb_status=st, trig=t or None, A=A, B=B, C=C, V=V, O=O, N=N, S2=S2, setups=setups,
+                vr=vr, op=op, piv=hv.get("piv"), score=score, entry=pl["entry"], sl=pl["sl"], targets=pl["targets"], qty=pl["qty"], risk_per_share=pl["risk"],
+                stop_rule=pl["rule"], gate=pl["gate"], news=items, news_score=ns, verdict=v)
+
+
+IDX = {"NIFTY 50": "^NSEI", "SENSEX": "^BSESN", "BANK NIFTY": "^NSEBANK"}
+
+
+def idx_item(it):
+    name, ys = it; now, nowm, open_ = ist()
+    try: o = orb(ybars(ys), now, nowm, open_)
+    except Exception as e: return dict(name=name, error=str(e))
+    if not o: return dict(name=name, error="Opening range forming / no data")
+    pl = {s: make_plan(o, s, o["last"], o["last"], 100000, 1, nowm, open_) for s in ("BUY", "SHORT")}
+    return dict(name=name, **o, plans={s: dict(entry=p["entry"], sl=p["sl"], t=p["targets"]) for s, p in pl.items()})
+
+
+@app.route("/api/indices")
+def api_idx():
+    if _cache.get("idx") and time.time() - _cache["idx"][0] < 45: return jsonify(_cache["idx"][1])
+    with ThreadPoolExecutor(3) as ex: items = list(ex.map(idx_item, IDX.items()))
+    d = dict(items=items, checked=datetime.now(timezone(timedelta(hours=5.5))).strftime("%H:%M:%S IST"))
+    _cache["idx"] = (time.time(), d)
+    return jsonify(d)
 
 
 def mv_item(r):
@@ -365,6 +428,15 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
 <h1>Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
 <div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
+<h2>Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
+<p class="mu">Opening range 09:15-09:30. Entry = first <b>closed</b> 5-min bar beyond the range (a wick is not a trigger). Stop = range midpoint. <span id="ixc"></span></p>
+<div id="ix" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
+<details class="box" style="margin-top:12px"><summary><b>Rules used (PDF + day-trader-skill, MIT)</b></summary><ul>
+<li><b>Entry timer:</b> only closed 5-min bars count; no entries before 09:30 or after 14:30 IST; late trigger (&gt;10 min old) = a different trade, wait for pullback.</li>
+<li><b>Exit planner:</b> stop and targets are set before entry; stop = opening-range midpoint; targets 1.5R / 2R / 3R. Never move the stop further away.</li>
+<li><b>Risk gate:</b> stop on the right side, loss ≤ your risk %, reward:risk ≥ 1:2, within cash, inside the entry window. Max 2 trades a day: take only the top 2.</li>
+<li><b>Scanner setups:</b> 20-day closing-high breakout / closing-low breakdown, reclaimed or lost 20-DMA.</li>
+<li>US-only parts (SEC filings, Congress trades, Alpaca broker) are not used. This app never places orders.</li></ul></details>
 <h2>Moneycontrol Live News <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
@@ -377,7 +449,7 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
 <div class="ft">Educational tool, not SEBI-registered advice. Signals are rule-based, no guarantee of profit. NSE data is unofficial and may be delayed or blocked.</div>
 <script>
-const $=s=>document.querySelector(s),cl=v=>v>=0?'g':'r',col=v=>/BUY|SHORT/.test(v)?'var(--g)':v.startsWith('WAIT')?'var(--y)':'var(--r)';
+const $=s=>document.querySelector(s),cl=v=>v>=0?'g':'r',col=v=>/^(BUY|SHORT)/.test(v)?'var(--g)':/^(WAIT|LATE)/.test(v)?'var(--y)':'var(--r)';
 const stt=p=>p<=-2?'Severe Breakdown':p<=-1?'Moderate Weakness':p<-.2?'Mild Selling':p<.2?'Defensive / Flat':p<1?'Mild Strength':'Outperforming (Green)';
 async function load(){$('#st').textContent='Loading…';
  try{const d=await(await fetch(`/api/scan?capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
@@ -410,6 +482,15 @@ async function loadComm(){try{const d=await(await fetch('/api/commodities')).jso
  $('#cmst').textContent='· last checked '+d.checked;cnx=Date.now()+120000}catch(e){$('#cmst').textContent='· error'}}
 setInterval(()=>{const s=Math.max(0,Math.round((cnx-Date.now())/1000));$('#cmc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
 loadComm();setInterval(loadComm,120000);
+let ixn=0;
+async function loadIdx(){try{const d=await(await fetch('/api/indices')).json();
+ $('#ix').innerHTML=d.items.map(x=>{if(x.error)return `<div class="box"><b>${x.name}</b><p class="y">${x.error}</p></div>`;
+  const tg=x.trig,pl=(s,lbl,lv)=>{const p=x.plans[s],on=tg&&tg.side==s,c=s=='BUY'?'var(--g)':'var(--r)';return `<div style="border:1px solid ${on?c:'var(--bd)'};border-radius:8px;padding:8px;margin-top:8px"><b style="color:${c}">${lbl} ${lv}</b>${on?` <span class="pill" style="background:${c}">TRIGGERED ${tg.time} @ ${tg.price}${tg.late?' (late)':''}</span>`:''}<br>Entry <b>${p.entry}</b> · SL <b class="r">${p.sl}</b> · T1 <b class="g">${p.t[0]}</b> · T2 <b class="g">${p.t[1]}</b> · T3 <b class="g">${p.t[2]}</b></div>`};
+  return `<div class="box"><b style="font-size:16px">${x.name}</b> <span class="pill" style="background:${tg?(tg.side=='BUY'?'var(--g)':'var(--r)'):x.expired?'var(--mu)':'var(--y)'}">${tg?'TRIGGERED '+tg.side:x.expired?'EXPIRED':'WAITING'}</span>
+  <div style="font-size:22px;font-weight:700;margin:6px 0">${x.last}</div><div class="mu">OR High <b>${x.orh}</b> · Mid ${x.mid} · Low <b>${x.orl}</b><br>Distance: ${(x.orh-x.last).toFixed(1)} pts to High · ${(x.last-x.orl).toFixed(1)} pts to Low</div>${pl('BUY','Buy above','OR High')}${pl('SHORT','Short below','OR Low')}</div>`}).join('');
+ $('#ixst').textContent='· last checked '+d.checked;ixn=Date.now()+60000}catch(e){$('#ixst').textContent='· error'}}
+setInterval(()=>{const s=Math.max(0,Math.round((ixn-Date.now())/1000));$('#ixc').textContent='Next check in '+s+'s'},1000);
+loadIdx();setInterval(loadIdx,60000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
@@ -423,14 +504,14 @@ function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  h+=`<h2>The 4-Step Technical Verification</h2>`;
  d.trades.forEach(t=>{const sh=t.side=='SHORT',m=(b)=>`<span style="background:${b?'var(--g)':'var(--r)'}">${b?'✔':'✘'}</span>`;
   h+=`<div class="box" style="margin-bottom:14px"><b style="font-size:16px">${t.symbol}</b> <span class="mu">${t.name} · ${t.side}</span> <span class="pill" style="background:${col(t.verdict)}">${t.verdict}</span>
-  ${t.verdict=='AVOID'?'':`<div class="lv"><div>Entry<b>₹${t.entry}</b></div><div>Stop Loss<b class="r">₹${t.sl}</b></div><div>Target 1 (1:1.5)<b class="g">₹${t.targets[0]}</b></div><div>Target 2 (1:2)<b class="g">₹${t.targets[1]}</b></div><div>Target 3 (1:3)<b class="g">₹${t.targets[2]}</b></div><div>Quantity<b>${t.qty}</b>risk/share ₹${t.risk_per_share}</div></div>`}
+  ${t.verdict=='AVOID'?'':`<div class="lv"><div>Entry ${t.trig?'(triggered)':'(break level)'}<b>₹${t.entry}</b></div><div>Stop Loss<b class="r">₹${t.sl}</b></div><div>Target 1 (1:1.5)<b class="g">₹${t.targets[0]}</b></div><div>Target 2 (1:2)<b class="g">₹${t.targets[1]}</b></div><div>Target 3 (1:3)<b class="g">₹${t.targets[2]}</b></div><div>Quantity<b>${t.qty}</b>risk/share ₹${t.risk_per_share}</div></div>`}
   <div class="ck"><div>${m(t.A)}<b>A. VWAP ${sh?'Resistance':'Support'}</b><br>LTP ₹${t.ltp} vs VWAP ₹${t.vwap}. Must be ${sh?'below':'above'} VWAP.</div>
-  <div>${m(t.B)}<b>B. Opening Range ${sh?'Breakdown':'Breakout'}</b><br>OR High ${t.orh??'-'} / Low ${t.orl??'-'}${t.orb_ready?'':' (valid after 09:30)'}</div>
+  <div>${m(t.B)}<b>B. ORB entry timer</b><br><b>${t.orb_status}</b>${t.trig?` · bar closed ${t.trig.time} @ ${t.trig.price}${t.trig.late?' (late = different trade)':''}`:''}<br>OR High ${t.orh??'-'} / Mid ${t.mid??'-'} / Low ${t.orl??'-'}</div>
   <div>${m(t.C)}<b>C. Sector Correlation</b><br>${t.sector} and stock must move together.</div>
   <div>${m(true)}<b>D. Risk-to-Reward &gt; 1:2</b><br>T2 = 1:2, T3 = 1:3.</div>
   <div>${m(t.V)}<b>E. Volume</b><br>${t.vr??'n/a'}x of 20-day avg (need ≥1.0x)</div>
   <div>${m(t.O)}<b>F. Option Chain</b><br>${t.op?`PCR ${t.op.pcr} · ${t.op.label}`:'Not in F&O / n/a'}</div></div>
-  <p class="mu">Score <b>${t.score}/6</b> (VWAP, ORB, Sector, Volume, Options, News)${t.piv?` · Pivots S2 ${t.piv.s2} · S1 ${t.piv.s1} · P ${t.piv.p} · R1 ${t.piv.r1} · R2 ${t.piv.r2}`:''}${t.op?` · OI Support ${t.op.support} · OI Resistance ${t.op.resistance} · Max Pain ${t.op.maxpain}`:''}</p>
+  <p class="mu">Score <b>${t.score}/7</b> (VWAP, ORB, Sector, Volume, Options, News, Daily setup) · Setups: ${t.setups.join(', ')||'none'} · Stop rule: ${t.stop_rule}<br>Risk gate: ${t.gate.map(g=>`<span class="${g[1]?'g':'r'}">${g[1]?'✔':'✘'} ${g[0]}</span>`).join(' · ')}<br>${t.piv?` · Pivots S2 ${t.piv.s2} · S1 ${t.piv.s1} · P ${t.piv.p} · R1 ${t.piv.r1} · R2 ${t.piv.r2}`:''}${t.op?` · OI Support ${t.op.support} · OI Resistance ${t.op.resistance} · Max Pain ${t.op.maxpain}`:''}</p>
   <p><b>Moneycontrol news</b> · score <b class="${cl(t.news_score*(sh?-1:1))}">${t.news_score}</b></p><ul>${t.news.map(n=>`<li><a href="${n.link}" target="_blank" rel="noopener">${n.title}</a></li>`).join('')||'<li class="mu">No recent news found</li>'}</ul></div>`})}
  if(d.warnings)h+=`<p class="mu">${d.warnings.join('<br>')}</p>`;$('#out').innerHTML=h}
 load();setInterval(load,30000);

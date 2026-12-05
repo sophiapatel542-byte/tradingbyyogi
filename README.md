@@ -21,3 +21,6 @@ Open http://localhost:5000
 
 ## Deploy on Vercel
 Push to GitHub -> vercel.com -> Add New Project -> import repo -> Deploy.
+
+## Credits
+Entry timer, exit planner, risk gate and scanner rules adapted from github.com/Jakeschincariol/day-trader-skill (MIT License, (c) 2026 Jake Schincariol).
