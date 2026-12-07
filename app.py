@@ -98,7 +98,7 @@ def options(sym, idx=False):
         pcr = round(poi / coi, 2) if coi else 0
         sig = 1 if (pcr >= 1.1 and dp > dc) else -1 if (pcr <= 0.9 and dc > dp) else 0
         return dict(pcr=pcr, maxpain=mp, support=max(pe, key=lambda k: pe[k]["openInterest"]), resistance=max(ce, key=lambda k: ce[k]["openInterest"]),
-                    signal=sig, label={1: "Bullish (Put writing)", -1: "Bearish (Call writing)", 0: "Neutral"}[sig], expiry=exp)
+                    signal=sig, label={1: "Bullish (Put writing)", -1: "Bearish (Call writing)", 0: "Neutral"}[sig], expiry=exp, spot=rc.get("underlyingValue"), dte=(datetime.strptime(exp, "%d-%b-%Y").date() - datetime.now(timezone(timedelta(hours=5.5))).date()).days)
     except Exception:
         return None
 
@@ -283,22 +283,53 @@ def patterns():
     return p
 
 
+def ago(ts):
+    m = int((time.time() - ts) / 60)
+    return "just now" if m < 2 else f"{m} min ago" if m < 90 else f"{m // 60} h ago"
+
+
+def _grab(a):
+    src, u = a; out = []
+    try:
+        for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
+            t = (i.findtext("title") or "").strip()
+            try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
+            except Exception: ts = 0
+            if t and time.time() - 129600 <= ts <= time.time() + 3600:  # only the last 36 hours: old items (like April) are dropped
+                out.append(dict(title=t, link=i.findtext("link"), ts=ts, src=i.findtext("source") or src))
+    except Exception:
+        pass
+    return out
+
+
 def news_feed():
-    items, seen = [], set()
-    urls = FEEDS + ["https://news.google.com/rss/search?q=" + up.quote("moneycontrol stocks when:1d") + "&hl=en-IN&gl=IN&ceid=IN:en"]
-    for u in urls:
-        if items and "google" in u: break
-        try:
-            for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
-                t = (i.findtext("title") or "").strip()
-                if t and t not in seen:
-                    seen.add(t)
-                    try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
-                    except Exception: ts = 0
-                    items.append(dict(title=t, link=i.findtext("link"), ts=ts))
-        except Exception:
-            pass
-    return sorted(items, key=lambda x: -x["ts"])[:70]
+    G = lambda q: "https://news.google.com/rss/search?q=" + up.quote(q + " when:1d") + "&hl=en-IN&gl=IN&ceid=IN:en"
+    srcs = [("Moneycontrol", u) for u in FEEDS] + [("Economic Times", "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms"),
+            ("Mint", "https://www.livemint.com/rss/markets"), ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
+            ("Google News", G("Nifty Sensex stocks")), ("Google News", G("stocks to watch India")), ("Google News", G("site:moneycontrol.com stocks"))]
+    seen, items = set(), []
+    with ThreadPoolExecutor(8) as ex:
+        for lst in ex.map(_grab, srcs):
+            for x in lst:
+                if x["title"] not in seen: seen.add(x["title"]); items.append(x)
+    return sorted(items, key=lambda x: -x["ts"])[:80]
+
+
+@app.route("/api/pulse")
+def api_pulse():
+    if _cache.get("pu") and time.time() - _cache["pu"][0] < 40: return jsonify(_cache["pu"][1])
+    def sf(f):
+        try: return f()
+        except Exception: return None
+    with ThreadPoolExecutor(4) as ex:
+        fn, fb = ex.submit(options, "NIFTY", True), ex.submit(options, "BANKNIFTY", True)
+        ff, fi = ex.submit(sf, lambda: nse("fiidiiTradeReact")), ex.submit(sf, lambda: nse("allIndices"))
+        no, bo, fd, ai = fn.result(), fb.result(), ff.result(), fi.result()
+    vix = next(({"last": x["last"], "pc": x["percentChange"]} for x in (ai or {}).get("data", []) if x["index"] == "INDIA VIX"), None)
+    fii = [dict(cat=r.get("category"), date=r.get("date"), buy=r.get("buyValue"), sell=r.get("sellValue"), net=r.get("netValue")) for r in fd] if isinstance(fd, list) else None
+    d = dict(vix=vix, nifty=no, bank=bo, fii=fii, checked=datetime.now(timezone(timedelta(hours=5.5))).strftime("%d %b %Y %H:%M:%S IST"))
+    _cache["pu"] = (time.time(), d)
+    return jsonify(d)
 
 
 @app.route("/api/news")
@@ -309,7 +340,7 @@ def api_news():
     for x in news_feed():
         sent, sc = senti(x["title"])
         out.append(dict(title=x["title"], link=x["link"], sentiment=sent, score=sc, stocks=[dict(symbol=s, pc=pc) for s, r, pc in pats if r.search(x["title"])][:3],
-                        time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %H:%M") if x["ts"] else ""))
+                        time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %Y %H:%M"), ago=ago(x["ts"]), src=x["src"]))
     d = dict(items=out, checked=datetime.now(ist).strftime("%H:%M:%S IST"))
     _cache["news"] = (time.time(), d)
     return jsonify(d)
@@ -341,8 +372,8 @@ def comm_news(c):
         except Exception:
             pass
     ist = timezone(timedelta(hours=5.5))
-    items = sorted(items, key=lambda x: -x["ts"])[:6]
-    for x in items: x["time"] = datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %H:%M") if x["ts"] else ""
+    items = sorted([x for x in items if time.time() - 259200 <= x["ts"] <= time.time() + 3600], key=lambda x: -x["ts"])[:6]
+    for x in items: x["time"] = datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %Y %H:%M") + " · " + ago(x["ts"])
     return items
 
 
@@ -497,7 +528,7 @@ def home(): return Response(PAGE, mimetype="text/html")
 
 PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Intraday Stock Selection Dashboard</title><style>
-:root{color-scheme:light;--nv:#0f172a;--mu:#64748b;--bd:#e2e8f0;--bl:#0b7bc1;--g:#16a34a;--r:#dc2626;--y:#d97706}
+:root{color-scheme:light;--nv:#0f172a;--mu:#64748b;--bd:#e2e8f0;--bl:#2563eb;--g:#16a34a;--r:#dc2626;--y:#d97706}
 *{box-sizing:border-box}body{margin:0;background:#fff;color:var(--nv);font:14px/1.5 Roboto,system-ui,sans-serif;padding:24px 16px;max-width:960px;margin:auto}
 body:before{content:"INTRADAY SCANNER";position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font:900 90px sans-serif;color:rgba(15,23,42,.035);transform:rotate(-30deg);pointer-events:none;z-index:0}
 main{position:relative;z-index:1}h1{font-size:24px;margin:0}.sub{color:var(--mu);margin:2px 0 14px}
@@ -516,10 +547,14 @@ td{padding:8px;border-top:1px solid var(--bd)}.tw{overflow-x:auto}
 .pill{padding:3px 10px;border-radius:99px;font-weight:700;color:#fff;font-size:12px}a{color:var(--bl)}li{margin:2px 0}
 input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}button{padding:7px 14px;border:0;border-radius:6px;background:var(--bl);color:#fff;cursor:pointer}
 .ft{margin-top:30px;border-top:1px solid var(--bd);padding-top:10px;color:var(--mu);font-size:12px}
+html{scroll-behavior:smooth;scroll-padding-top:60px}nav{position:sticky;top:0;z-index:5;display:flex;gap:16px;align-items:center;background:#fff;border-bottom:1px solid var(--bd);padding:10px 0;overflow-x:auto;white-space:nowrap;font-size:13px}
+nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var(--bl)}.brand{color:var(--bl);font-size:16px}#clk{margin-left:auto;color:var(--mu);font-size:12px}
+.pg{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}.big{font-size:26px;font-weight:700;margin:4px 0}
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
-<h1>Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
+<nav><b class="brand">Intraday Pulse</b><a href="#s-pulse">Pulse</a><a href="#s-index">Index Entry</a><a href="#s-breadth">Breadth</a><a href="#s-news">News</a><a href="#s-comm">Commodities</a><a href="#s-bt">Backtest</a><span id="clk"></span></nav><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
 <div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
-<h2>Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-pulse">Market Pulse <span id="pust" class="mu" style="font-size:12px"></span></h2><div id="pu" class="pg"></div>
+<h2 id="s-index">Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">Opening range 09:15-09:30. Entry = first <b>closed</b> 5-min bar beyond the range (a wick is not a trigger). Stop = range midpoint. <span id="ixc"></span></p>
 <div id="ix" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
 <details class="box" style="margin-top:12px"><summary><b>Rules used (PDF + day-trader-skill, MIT)</b></summary><ul>
@@ -528,16 +563,16 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <li><b>Risk gate:</b> stop on the right side, loss ≤ your risk %, reward:risk ≥ 1:2, within cash, inside the entry window. Max 2 trades a day: take only the top 2.</li>
 <li><b>Scanner setups:</b> 20-day closing-high breakout / closing-low breakdown, reclaimed or lost 20-DMA.</li>
 <li>US-only parts (SEC filings, Congress trades, Alpaca broker) are not used. This app never places orders.</li></ul></details>
-<h2>Market Breadth: Advances &amp; Declines (live) <span id="brst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-breadth">Market Breadth: Advances &amp; Declines (live) <span id="brst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">NSE index breadth, refreshed every 1 min. Shows now vs the previous reading and the change. <span id="brc"></span></p><div class="mu" style="margin:6px 0">Chart index: <select id="brsel" onchange="BSEL=this.value;loadBr()"><option>NIFTY TOTAL MARKET</option><option>NIFTY 500</option><option>NIFTY 50</option><option>NIFTY BANK</option><option>NIFTY MIDCAP 100</option><option>NIFTY SMALLCAP 100</option></select></div><div id="br"></div>
-<h2>Moneycontrol Live News <span id="nwst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-news">Live Market News · Moneycontrol, ET, Mint, BS <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nw" class="tw" style="margin-top:10px"></div></div>
 <div id="out"></div>
-<h2>Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-comm">Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
 <p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
-<h2>Backtest: ORB method on past data <span id="btst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-bt">Backtest: ORB method on past data <span id="btst" class="mu" style="font-size:12px"></span></h2>
 <div class="box">Symbols <input id="btsym" value="NIFTY,SENSEX,BANKNIFTY" style="width:280px"> Side <select id="btside"><option value="both">Both</option><option value="buy">Buy only</option><option value="short">Short only</option></select>
  Cost % <input id="btcost" type="number" step="0.01" value="0.05" style="width:70px"> <button onclick="runBT()">Run backtest</button>
  <p class="mu">Uses your Capital and Risk % above. Rules: 15-min range, first closed 5-min bar beyond it (09:30-14:30), SL = range midpoint, 50% booked at 1.5R then SL to entry, rest at 3R, exit by 15:15. Stop is assumed hit first if stop and target fall in the same bar. Free data covers only the last ~60 days, so the sample is small. Past results do not predict the future.</p><div id="bt"></div></div>
@@ -546,6 +581,7 @@ input{width:110px;padding:6px;border:1px solid var(--bd);border-radius:6px}butto
 <h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
 <div class="ft">Educational tool, not SEBI-registered advice. Signals are rule-based, no guarantee of profit. NSE data is unofficial and may be delayed or blocked.</div>
 <script>
+const istDay=()=>new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Kolkata'});
 const $=s=>document.querySelector(s),cl=v=>v>=0?'g':'r',col=v=>/^(BUY|SHORT)/.test(v)?'var(--g)':/^(WAIT|LATE)/.test(v)?'var(--y)':'var(--r)';
 const stt=p=>p<=-2?'Severe Breakdown':p<=-1?'Moderate Weakness':p<-.2?'Mild Selling':p<.2?'Defensive / Flat':p<1?'Mild Strength':'Outperforming (Green)';
 async function load(){$('#st').textContent='Loading…';
@@ -556,7 +592,7 @@ const op=(n,o)=>o?`<b>${n}</b>: PCR <b>${o.pcr}</b> · Max Pain ${o.maxpain} · 
 function extra(d){let h=`<div class="box" style="margin:10px 0">${op('NIFTY',d.nifty_opt)}${op('BANKNIFTY',d.bank_opt)}</div><h2>Movers beyond ±2% &amp; Moneycontrol News</h2>`;
  if(!d.movers.length)return h+'<p class="mu">No stock moved more than 2% in the market direction.</p>';
  return h+d.movers.map(x=>`<div class="box" style="margin-bottom:10px"><b>${x.symbol}</b> <span class="mu">${x.name}</span> <b class="${cl(x.pchange)}">${x.pchange}%</b> · Vol ${(x.volume||0).toLocaleString('en-IN')} · news score <b class="${cl(x.score)}">${x.score}</b><ul>${x.news.map(n=>`<li><a href="${n.link}" target="_blank" rel="noopener">${n.title}</a></li>`).join('')||'<li class="mu">No recent news found</li>'}</ul></div>`).join('')}
-function hist(d){try{const day=new Date().toISOString().slice(0,10);
+function hist(d){try{const day=istDay();
  localStorage.setItem('scan_'+day,JSON.stringify({t:d.time,bias:d.bias,n:d.nifty,b:d.banknifty,tr:d.trades.map(t=>({s:t.symbol,sd:t.side,v:t.verdict,e:t.entry,sl:t.sl,t1:t.targets[0],t2:t.targets[1],t3:t.targets[2]}))}));
  const ks=Object.keys(localStorage).filter(k=>k.startsWith('scan_')).sort().reverse().slice(0,15);
  $('#hist').innerHTML='<h2>Past Scans (old data)</h2><div class="tw"><table><tr><th>Date</th><th>Bias</th><th>Nifty</th><th>BankNifty</th><th>Trade ideas</th></tr>'+ks.map(k=>{const x=JSON.parse(localStorage[k]);return `<tr><td>${k.slice(5)}<br><span class="mu">${x.t}</span></td><td>${x.bias}</td><td class="${cl(x.n)}">${x.n}%</td><td class="${cl(x.b)}">${x.b}%</td><td>${x.tr.map(y=>`${y.s} ${y.sd} @${y.e} SL ${y.sl} T ${y.t1}/${y.t2}/${y.t3} (${y.v})`).join('<br>')||'No trade'}</td></tr>`}).join('')+'</table></div>'}catch(e){}}
@@ -566,7 +602,7 @@ async function loadNews(){try{const d=await(await fetch('/api/news')).json();
  $('#nwst').textContent='· last checked '+d.checked;nxt=Date.now()+300000;drawNews()}catch(e){$('#nwst').textContent='· news error'}}
 function drawNews(){const o=$('#onlyst').checked,sc={Positive:'var(--g)',Negative:'var(--r)',Neutral:'var(--mu)'};
  const L=NW.filter(x=>(!o||x.stocks.length)&&(NF=='all'||(NF=='pos'?x.score>0:x.score<0)));
- $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr><td class="mu">${x.time}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a></td></tr>`).join('')+'</table>':'<span class="mu">No matching news right now.</span>'}
+ $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr><td class="mu">${x.time}<br>${x.ago}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a><br><span class="mu">${x.src}</span></td></tr>`).join('')+'</table>':'<span class="mu">No news from the last 36 hours matched.</span>'}
 setInterval(()=>{const s=Math.max(0,Math.round((nxt-Date.now())/1000));$('#nwc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
 loadNews();setInterval(loadNews,300000);
 let cnx=0;
@@ -599,7 +635,22 @@ async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
   <div class="tw"><table><tr><th>Symbol</th><th>Days</th><th>Trades</th><th>Win %</th><th>Avg R</th><th>Total R</th><th>P&amp;L ₹</th><th>Max DD R</th></tr>${d.symbols.map(s=>s.error?`<tr><td>${s.name}</td><td colspan="7" class="r">${s.error}</td></tr>`:`<tr><td><b>${s.name}</b></td><td>${s.days}</td><td>${s.n}</td><td>${s.win??'-'}</td><td class="${cl(s.avg||0)}">${s.avg??'-'}</td><td class="${cl(s.total||0)}">${s.total??'-'}</td><td class="${cl(s.pnl||0)}">${(s.pnl||0).toLocaleString('en-IN')}</td><td>${s.dd??'-'}</td></tr>`).join('')}</table></div>
   <details><summary><b>All trades (latest ${d.trades.length})</b></summary><div class="tw"><table><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry time</th><th>Entry</th><th>SL</th><th>Result</th><th>R</th></tr>${[...d.trades].reverse().map(t=>`<tr><td>${t.date}</td><td>${t.symbol}</td><td class="${t.side=='BUY'?'g':'r'}">${t.side}</td><td>${t.time}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.why}</td><td class="${cl(t.R)}"><b>${t.R}</b></td></tr>`).join('')}</table></div></details>`
  }catch(e){$('#btst').textContent='Error: '+e}}
-const KEY=['NIFTY TOTAL MARKET','NIFTY 500','NIFTY 50','NIFTY BANK','NIFTY MIDCAP 100','NIFTY SMALLCAP 100'],BK='breadth_'+new Date().toISOString().slice(0,10);
+const istStr=()=>new Date().toLocaleString('en-IN',{timeZone:'Asia/Kolkata',weekday:'long',day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
+function mktOpen(){const p=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',weekday:'short',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date()),g=t=>p.find(x=>x.type==t).value,m=(+g('hour')%24)*60+ +g('minute');return !['Sat','Sun'].includes(g('weekday'))&&m>=555&&m<=930}
+setInterval(()=>{$('#clk').innerHTML=istStr()+' IST · '+(mktOpen()?'<b class="g">Market OPEN</b>':'<b class="r">Market CLOSED</b>')},1000);
+const PK='pcr_'+istDay();let PH=[];try{PH=JSON.parse(localStorage.getItem(PK)||'[]')}catch(e){}
+const spark=(a,c)=>{if(a.length<2)return '<div class="mu">Trend banel (page ughada thev)</div>';const lo=Math.min(...a),hi=Math.max(...a),r=(hi-lo)||1,W=220,Hh=44;return `<svg viewBox="0 0 ${W} ${Hh}" style="width:100%;height:50px"><polyline fill="none" stroke="${c}" stroke-width="2" points="${a.map((v,i)=>`${i/(a.length-1)*W},${Hh-4-(v-lo)/r*(Hh-8)}`).join(' ')}"/></svg>`};
+const mp=(n,o)=>o?`<div style="margin:6px 0"><b>${n}</b> spot ${o.spot} · Max Pain <b>${o.maxpain}</b> (${o.spot-o.maxpain>=0?'+':''}${Math.round(o.spot-o.maxpain)} pts)<br>OI Support <b class="g">${o.support}</b> · OI Resistance <b class="r">${o.resistance}</b><br><span class="mu">Expiry ${o.expiry} (${o.dte} days)</span></div>`:`<div class="mu">${n}: n/a</div>`;
+async function loadPulse(){try{const d=await(await fetch('/api/pulse')).json(),v=d.vix,o=d.nifty;
+ if(o){PH.push([clk(),o.pcr]);if(PH.length>400)PH.shift();try{localStorage.setItem(PK,JSON.stringify(PH))}catch(e){}}
+ const vl=v?(v.last<13?'Calm':v.last<18?'Normal':v.last<25?'Elevated':'Fear'):'',pl=o?(o.pcr>=1.2?'Bullish (put writing)':o.pcr<=.8?'Bearish (call writing)':'Neutral'):'';
+ $('#pu').innerHTML=`<div class="box"><b>India VIX</b>${v?`<div class="big">${v.last} <span class="${cl(-v.pc)}" style="font-size:14px">${v.pc}%</span></div><span class="pill" style="background:${v.last<18?'var(--g)':v.last<25?'var(--y)':'var(--r)'}">${vl}</span>`:'<p class="mu">n/a</p>'}<p class="mu">Fear gauge. Rising VIX = bigger swings expected (use smaller size). Falling VIX = calmer market.</p></div>
+ <div class="box"><b>Nifty PCR</b>${o?`<div class="big">${o.pcr}</div><span class="pill" style="background:${o.pcr>=1.2?'var(--g)':o.pcr<=.8?'var(--r)':'var(--y)'}">${pl}</span>${spark(PH.map(z=>z[1]),'#2563eb')}`:'<p class="mu">n/a</p>'}<p class="mu">Put OI ÷ Call OI. Above 1.2 = more put writing (support, bullish). Below 0.8 = more call writing (bearish).</p></div>
+ <div class="box"><b>Max Pain &amp; Expiry</b>${mp('NIFTY',d.nifty)}${mp('BANKNIFTY',d.bank)}<p class="mu">Strike where option writers lose least. Price often drifts toward it near expiry.</p></div>
+ <div class="box"><b>FII / DII (₹ Cr, cash)</b>${d.fii&&d.fii.length?d.fii.map(r=>`<div style="margin:6px 0">${r.cat} <span class="mu">${r.date}</span><br>Buy ${r.buy} · Sell ${r.sell} · Net <b class="${cl(parseFloat(String(r.net).replace(/,/g,'')))}">${r.net}</b></div>`).join(''):'<p class="mu">n/a</p>'}<p class="mu">Net buying by FII = money flowing in. FII selling with DII buying = domestic support.</p></div>`;
+ $('#pust').textContent='· '+d.checked}catch(e){$('#pust').textContent='· error'}}
+loadPulse();setInterval(loadPulse,60000);
+const KEY=['NIFTY TOTAL MARKET','NIFTY 500','NIFTY 50','NIFTY BANK','NIFTY MIDCAP 100','NIFTY SMALLCAP 100'],BK='breadth_'+istDay();
 let BH={},bm={},bnx=0,BSEL=KEY[0];try{BH=JSON.parse(localStorage.getItem(BK)||'{}');for(const k in BH){const h=BH[k],n=h.length;bm[k]={cur:h[n-1]&&{ts:h[n-1][0],a:h[n-1][1],d:h[n-1][2],u:h[n-1][3]},prev:n>1?{ts:h[n-2][0],a:h[n-2][1],d:h[n-2][2],u:h[n-2][3]}:null}}}catch(e){BH={};bm={}}
 const f=n=>n.toLocaleString('en-IN'),dl=(n,bad)=>n==null?'<span class="mu">first reading</span>':n==0?'<span class="mu">±0</span>':`<span class="${(n>0)!=!!bad?'g':'r'}">${n>0?'▲ +'+f(n):'▼ '+f(-n)}</span>`;
 const lab=r=>r>=2?['Strongly Bullish','var(--g)']:r>=1.2?['Bullish','var(--g)']:r>=.8?['Neutral','var(--y)']:r>=.5?['Bearish','var(--r)']:['Strongly Bearish','var(--r)'];
