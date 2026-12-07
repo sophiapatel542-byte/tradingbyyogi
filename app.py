@@ -70,13 +70,13 @@ def news(name, sym=None):
     for u in us:
         try:
             for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
-                t = (i.findtext("title") or "").strip()
+                t = clean(i.findtext("title"))
                 try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
                 except Exception: ts = 0
                 if t and t not in seen and time.time() - 259200 <= ts <= time.time() + 3600:
                     seen.add(t); lb, sc = senti(t)
-                    items.append(dict(title=t, link=i.findtext("link"), ts=ts, sentiment=lb, score=sc, ago=ago(ts),
-                                      src=i.findtext("source") or dom(u)))
+                    items.append(dict(title=t, link=safe(i.findtext("link")), ts=ts, sentiment=lb, score=sc, ago=ago(ts),
+                                      src=clean(i.findtext("source")) or dom(u)))
         except Exception:
             pass
     items = sorted(items, key=lambda x: -x["ts"])[:5]
@@ -298,15 +298,39 @@ def ago(ts):
     return "just now" if m < 2 else f"{m} min ago" if m < 90 else f"{m // 60} h ago"
 
 
+def clean(t): return re.sub(r'[<>"]', "", t or "").strip()
+
+
+def safe(u):
+    u = (u or "").strip()
+    return u if re.fullmatch(r"https?://[^\s\"'<>]+", u) else "#"
+
+
+def _grab_nse():
+    """Official NSE corporate announcements (results, orders, board meetings...) = real stock-specific news straight from the exchange."""
+    out, err = [], False
+    try:
+        j = nse("corporate-announcements", index="equities")
+        for r in (j if isinstance(j, list) else j.get("data", []))[:80]:
+            try: ts = datetime.strptime(r.get("an_dt") or r.get("sort_date"), "%d-%b-%Y %H:%M:%S").replace(tzinfo=timezone(timedelta(hours=5.5))).timestamp()
+            except Exception: continue
+            if time.time() - 129600 <= ts <= time.time() + 3600:
+                sy = re.sub(r"[^A-Z0-9&\-]", "", str(r.get("symbol", "")).upper())
+                out.append(dict(title=clean(f'{sy}: {r.get("desc", "")} - {(r.get("attchmntText") or "")[:150]}'), link="https://www.nseindia.com/companies-listing/corporate-filings-announcements?symbol=" + sy, ts=ts, src="NSE Announcements", sym=sy))
+    except Exception:
+        err = True
+    return "NSE Announcements", err, out
+
+
 def _grab(a):
     src, u = a; out = []; err = False
     try:
         for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
-            t = (i.findtext("title") or "").strip()
+            t = clean(i.findtext("title"))
             try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
             except Exception: ts = 0
             if t and time.time() - 129600 <= ts <= time.time() + 3600:  # only the last 36 hours
-                out.append(dict(title=t, link=i.findtext("link"), ts=ts, src=i.findtext("source") or src))
+                out.append(dict(title=t, link=safe(i.findtext("link")), ts=ts, src=clean(i.findtext("source")) or src))
     except Exception:
         err = True
     return src, err, out
@@ -318,10 +342,12 @@ def news_feed():
             ("Mint", "https://www.livemint.com/rss/markets"), ("Business Standard", "https://www.business-standard.com/rss/markets-106.rss"),
             ("Hindu BusinessLine", "https://www.thehindubusinessline.com/markets/feeder/default.rss"), ("The Hindu", "https://www.thehindu.com/business/markets/feeder/default.rss"),
             ("Financial Express", "https://www.financialexpress.com/market/feed/"), ("Indian Express", "https://indianexpress.com/section/business/market/feed/"),
-            ("Google News", G("Nifty Sensex stocks")), ("Google News", G("stocks to watch India")), ("Google News", G("site:moneycontrol.com stocks"))]
+            ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5ENSEI&region=IN&lang=en-IN"), ("Yahoo Finance", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EBSESN&region=IN&lang=en-IN"), ("RBI", "https://www.rbi.org.in/pressreleases_rss.xml"), ("SEBI", "https://www.sebi.gov.in/sebirss.xml"),
+            ("Google News", G("Nifty today")), ("Google News", G("Bank Nifty")), ("Google News", G("FII DII India market")), ("Google News", G("Nifty Sensex stocks")), ("Google News", G("stocks to watch India")), ("Google News", G("site:moneycontrol.com stocks"))]
     seen, items, st = set(), [], {}
-    with ThreadPoolExecutor(10) as ex:
-        for src, err, lst in ex.map(_grab, srcs):
+    with ThreadPoolExecutor(12) as ex:
+        fs = [ex.submit(_grab, a) for a in srcs] + [ex.submit(_grab_nse)]
+        for src, err, lst in [f.result() for f in fs]:
             s_ = st.setdefault(src, [0, True]); s_[0] += len(lst); s_[1] = s_[1] and err
             for x in lst:
                 if x["title"] not in seen: seen.add(x["title"]); items.append(x)
@@ -347,13 +373,13 @@ def api_pulse():
 
 @app.route("/api/news")
 def api_news():
-    if _cache.get("news") and time.time() - _cache["news"][0] < 60: return jsonify(_cache["news"][1])
+    if _cache.get("news") and time.time() - _cache["news"][0] < 30: return jsonify(_cache["news"][1])
     pats, ist = patterns(), timezone(timedelta(hours=5.5))
     out = []
     fd, st = news_feed()
     for x in fd:
         sent, sc = senti(x["title"])
-        out.append(dict(title=x["title"], link=x["link"], sentiment=sent, score=sc, stocks=[dict(symbol=s, pc=pc) for s, r, pc in pats if r.search(x["title"])][:3],
+        out.append(dict(title=x["title"], link=x["link"], sentiment=sent, score=sc, stocks=([dict(symbol=x["sym"], pc=None)] if x.get("sym") else []) + [dict(symbol=s, pc=pc) for s, r, pc in pats if r.search(x["title"]) and s != x.get("sym")][:3],
                         time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %Y %H:%M"), ago=ago(x["ts"]), src=x["src"]))
     d = dict(items=out, sources=[dict(name=k, n=v[0], err=v[1]) for k, v in st.items()], checked=datetime.now(ist).strftime("%d %b %Y %H:%M:%S IST"))
     _cache["news"] = (time.time(), d)
@@ -377,12 +403,12 @@ def comm_news(c):
     for u in ["https://news.google.com/rss/search?q=" + up.quote(c["q"] + " when:1d") + "&hl=en-IN&gl=IN&ceid=IN:en", "https://feeds.finance.yahoo.com/rss/2.0/headline?s=" + up.quote(c["sym"]) + "&region=US&lang=en-US"] + CFEEDS:
         try:
             for i in ET.fromstring(requests.get(u, headers=H, timeout=8).content).iter("item"):
-                t = (i.findtext("title") or "").strip()
+                t = clean(i.findtext("title"))
                 if not t or t in seen or ("news.google" not in u and "yahoo" not in u and not any(k in t.lower() for k in c["kw"])): continue
                 seen.add(t)
                 try: ts = email.utils.parsedate_to_datetime(i.findtext("pubDate")).timestamp()
                 except Exception: ts = 0
-                items.append(dict(title=t, link=i.findtext("link"), ts=ts, src=i.findtext("source") or dom(u), score=csenti(t)))
+                items.append(dict(title=t, link=safe(i.findtext("link")), ts=ts, src=clean(i.findtext("source")) or dom(u), score=csenti(t)))
         except Exception:
             pass
     ist = timezone(timedelta(hours=5.5))
@@ -566,10 +592,18 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 .pg{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px}.big{font-size:26px;font-weight:700;margin:4px 0}
 .tab{display:none}.tab.on{display:block}nav a.act{color:var(--bl);border-bottom:2px solid var(--bl)}.box{box-shadow:0 1px 3px rgba(15,23,42,.06)}
 .chip{display:inline-block;border:1px solid var(--bd);border-radius:99px;padding:2px 9px;margin:2px 3px 2px 0;font-size:12px}.sm{font-size:11px!important;padding:1px 7px!important}
+@keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}@keyframes flash{0%{background:#dbeafe}100%{background:transparent}}@keyframes mq{from{transform:translateX(0)}to{transform:translateX(-50%)}}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(22,163,74,.6)}70%{box-shadow:0 0 0 7px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}@keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}@keyframes bar{from{width:0}to{width:100%}}
+.tab.on{animation:fadeUp .35s ease}.box{transition:transform .2s,box-shadow .2s}.box:hover{transform:translateY(-2px);box-shadow:0 6px 16px rgba(15,23,42,.1)}button{transition:filter .15s,transform .1s}button:hover{filter:brightness(1.1)}button:active{transform:scale(.97)}
+.live{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:var(--g);vertical-align:middle}.live i{width:8px;height:8px;border-radius:50%;background:var(--g);animation:pulse 1.6s infinite}
+.sk{height:44px;border-radius:8px;margin:6px 0;background:linear-gradient(90deg,#f1f5f9 25%,#e2e8f0 37%,#f1f5f9 63%);background-size:400% 100%;animation:shimmer 1.4s infinite}
+#tick{overflow:hidden;border-bottom:1px solid var(--bd);background:#f8fafc;white-space:nowrap}#tk{display:inline-block;animation:mq 60s linear infinite;padding:6px 0}#tick:hover #tk{animation-play-state:paused}.ti{margin-right:34px;font-size:12px}.ti i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px}
+.nr{animation:fadeUp .4s both}.nr.new td{animation:flash 3s ease}.bar{height:3px;background:var(--bd);border-radius:3px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--bl);width:0}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
-<nav><b class="brand">Intraday Pulse</b><a href="#" data-t="pulse" onclick="showTab('pulse');return false">Pulse &amp; Index</a><a href="#" data-t="scan" onclick="showTab('scan');return false">Stock Scanner</a><a href="#" data-t="news" onclick="showTab('news');return false">News</a><a href="#" data-t="comm" onclick="showTab('comm');return false">Commodities</a><a href="#" data-t="bt" onclick="showTab('bt');return false">Backtest</a><span id="clk"></span></nav><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
+<nav><b class="brand">Intraday Pulse</b><a href="#" data-t="pulse" onclick="showTab('pulse');return false">Pulse &amp; Index</a><a href="#" data-t="scan" onclick="showTab('scan');return false">Stock Scanner</a><a href="#" data-t="news" onclick="showTab('news');return false">News</a><a href="#" data-t="comm" onclick="showTab('comm');return false">Commodities</a><a href="#" data-t="bt" onclick="showTab('bt');return false">Backtest</a><span id="clk"></span></nav><div id="tick"><div id="tk"><span class="ti mu">Live headlines load hot ahet…</span></div></div><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
 <div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
-<div class="tab t-pulse on"><h2 id="s-pulse">Market Pulse <span id="pust" class="mu" style="font-size:12px"></span></h2><div id="pu" class="pg"></div>
+<div class="tab t-pulse on"><h2 id="s-pulse">Market Pulse <span id="pust" class="mu" style="font-size:12px"></span></h2><div id="pu" class="pg"><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div></div>
 <h2 id="s-index">Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">Opening range 09:15-09:30. Entry = first <b>closed</b> 5-min bar beyond the range (a wick is not a trigger). Stop = range midpoint. <span id="ixc"></span></p>
 <div id="ix" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
@@ -579,11 +613,11 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 <li><b>Risk gate:</b> stop on the right side, loss ≤ your risk %, reward:risk ≥ 1:2, within cash, inside the entry window. Max 2 trades a day: take only the top 2.</li>
 <li><b>Scanner setups:</b> 20-day closing-high breakout / closing-low breakdown, reclaimed or lost 20-DMA.</li>
 <li>US-only parts (SEC filings, Congress trades, Alpaca broker) are not used. This app never places orders.</li></ul></details>
-<h2 id="s-breadth">Market Breadth: Advances &amp; Declines (live) <span id="brst" class="mu" style="font-size:12px"></span></h2>
+<h2 id="s-breadth">Market Breadth: Advances &amp; Declines <span class="live"><i></i>LIVE</span> <span id="brst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">NSE index breadth, refreshed every 1 min. Shows now vs the previous reading and the change. <span id="brc"></span></p><div class="mu" style="margin:6px 0">Chart index: <select id="brsel" onchange="BSEL=this.value;loadBr()"><option>NIFTY TOTAL MARKET</option><option>NIFTY 500</option><option>NIFTY 50</option><option>NIFTY BANK</option><option>NIFTY MIDCAP 100</option><option>NIFTY SMALLCAP 100</option></select></div><div id="br"></div>
-</div><div class="tab t-news"><h2 id="s-news">Live Market News · Moneycontrol, ET, Mint, BS <span id="nwst" class="mu" style="font-size:12px"></span></h2>
+</div><div class="tab t-news"><h2 id="s-news">Live Market News · NSE, Moneycontrol, ET, Mint, BS <span class="live"><i></i>LIVE</span> <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
- &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div id="nwsrc" style="margin-top:8px"></div><div id="nwsum" style="margin:8px 0"></div><div id="nw" class="tw"></div></div>
+ &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div class="bar"><i id="nwbar"></i></div><div id="nwsrc" style="margin-top:8px"></div><div id="nwsum" style="margin:8px 0"></div><div id="nw" class="tw"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
 </div><div class="tab t-scan"><div id="out"></div></div>
 <div class="tab t-comm"><h2 id="s-comm">Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
@@ -612,17 +646,20 @@ function hist(d){try{const day=istDay();
  localStorage.setItem('scan_'+day,JSON.stringify({t:d.time,bias:d.bias,n:d.nifty,b:d.banknifty,tr:d.trades.map(t=>({s:t.symbol,sd:t.side,v:t.verdict,e:t.entry,sl:t.sl,t1:t.targets[0],t2:t.targets[1],t3:t.targets[2]}))}));
  const ks=Object.keys(localStorage).filter(k=>k.startsWith('scan_')).sort().reverse().slice(0,15);
  $('#hist').innerHTML='<h2>Past Scans (old data)</h2><div class="tw"><table><tr><th>Date</th><th>Bias</th><th>Nifty</th><th>BankNifty</th><th>Trade ideas</th></tr>'+ks.map(k=>{const x=JSON.parse(localStorage[k]);return `<tr><td>${k.slice(5)}<br><span class="mu">${x.t}</span></td><td>${x.bias}</td><td class="${cl(x.n)}">${x.n}%</td><td class="${cl(x.b)}">${x.b}%</td><td>${x.tr.map(y=>`${y.s} ${y.sd} @${y.e} SL ${y.sl} T ${y.t1}/${y.t2}/${y.t3} (${y.v})`).join('<br>')||'No trade'}</td></tr>`}).join('')+'</table></div>'}catch(e){}}
-let NW=[],NF='all',seenT=new Set(),newSet=new Set(),first=true,nxt=0;
+let NW=[],drawn=new Set(),NF='all',seenT=new Set(),newSet=new Set(),first=true,nxt=0;
 async function loadNews(){try{const d=await(await fetch('/api/news')).json();
  d.items.forEach(x=>{if(!first&&!seenT.has(x.title))newSet.add(x.title);seenT.add(x.title)});first=false;NW=d.items;$('#nwsrc').innerHTML='<span class="mu">Sources (fresh, last 36 h):</span> '+d.sources.map(s=>`<span class="chip" style="border-color:${s.err?'var(--r)':s.n?'var(--g)':'var(--bd)'}">${s.err?'✘':s.n?'●':'○'} ${s.name} ${s.n}</span>`).join(' ');
- $('#nwst').textContent='· last checked '+d.checked;nxt=Date.now()+300000;drawNews()}catch(e){$('#nwst').textContent='· news error'}}
+ $('#nwst').textContent='· last checked '+d.checked;nxt=Date.now()+60000;tickNews();drawNews()}catch(e){$('#nwst').textContent='· news error'}}
+function tickNews(){const b=$('#nwbar');if(b){b.style.animation='none';void b.offsetWidth;b.style.animation='bar 60s linear'}
+ const L=NW.slice(0,16),h=L.map(x=>`<span class="ti"><i style="background:${SC[x.sentiment]}"></i>${x.stocks[0]?'<b>'+x.stocks[0].symbol+'</b> ':''}${x.title}</span>`).join('');
+ $('#tk').innerHTML=h+h;$('#tk').style.animationDuration=Math.max(30,L.reduce((a,x)=>a+x.title.length,0)*.16)+'s'}
 function drawNews(){const o=$('#onlyst').checked,sc=SC;
  const cnt={Positive:0,Negative:0,Neutral:0},by={};NW.forEach(x=>{cnt[x.sentiment]++;x.stocks.forEach(s=>{const b=by[s.symbol]=by[s.symbol]||{n:0,sc:0};b.n++;b.sc+=x.score})});
  $('#nwsum').innerHTML=`<b>Sentiment mix (${NW.length} news):</b> <span class="g">Positive ${cnt.Positive}</span> · <span class="r">Negative ${cnt.Negative}</span> · Neutral ${cnt.Neutral}<br>`+Object.entries(by).sort((a,b)=>b[1].n-a[1].n).slice(0,14).map(([k,b])=>`<span class="chip" style="border-color:${b.sc>0?'var(--g)':b.sc<0?'var(--r)':'var(--bd)'}"><b>${k}</b> ${b.n} · ${b.sc>0?'Positive':b.sc<0?'Negative':'Neutral'}</span>`).join(' ');
  const L=NW.filter(x=>(!o||x.stocks.length)&&(NF=='all'||(NF=='pos'?x.score>0:x.score<0)));
- $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr><td class="mu">${x.time}<br>${x.ago}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a><br><span class="mu">${x.src}</span></td></tr>`).join('')+'</table>':'<span class="mu">No news from the last 36 hours matched.</span>'}
+ $('#nw').innerHTML=L.length?'<table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>'+L.map(x=>`<tr class="nr ${newSet.has(x.title)?'new':''}" ${drawn.has(x.title)?'style="animation:none"':''}><td class="mu">${x.time}<br>${x.ago}</td><td>${x.stocks.map(s=>`<b>${s.symbol}</b>${s.pc==null?'':` <span class="${cl(s.pc)}">${s.pc}%</span>`}`).join('<br>')||'<span class="mu">-</span>'}</td><td><span class="pill" style="background:${sc[x.sentiment]}">${x.sentiment}</span></td><td>${newSet.has(x.title)?'<span class="pill" style="background:var(--bl)">NEW</span> ':''}<a href="${x.link}" target="_blank" rel="noopener">${x.title}</a><br><span class="mu">${x.src}</span></td></tr>`).join('')+'</table>':'<span class="mu">Koni fresh news milali nahi. Varche Sources chips baga (✘ = source band).</span>';L.forEach(x=>drawn.add(x.title))}
 setInterval(()=>{const s=Math.max(0,Math.round((nxt-Date.now())/1000));$('#nwc').textContent='Next check in '+Math.floor(s/60)+':'+String(s%60).padStart(2,'0')},1000);
-loadNews();setInterval(loadNews,300000);
+loadNews();setInterval(loadNews,60000);
 let cnx=0;
 async function loadComm(){try{const d=await(await fetch('/api/commodities')).json(),dc={UP:'var(--g)',DOWN:'var(--r)',SIDEWAYS:'var(--y)'},ar={UP:'▲',DOWN:'▼',SIDEWAYS:'◆'};
  $('#cm').innerHTML=d.items.map(x=>`<div class="box"><b style="font-size:16px">${x.name}</b> <span class="pill" style="background:${dc[x.direction]}">${ar[x.direction]} ${x.direction}</span>
