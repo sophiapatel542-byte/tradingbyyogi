@@ -551,6 +551,108 @@ def api_breadth():
     return jsonify(out)
 
 
+SG = {"NIFTY": ("^NSEI", "NIFTYBEES.NS"), "BANKNIFTY": ("^NSEBANK", "BANKBEES.NS")}
+
+
+def y1m(ys):
+    j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(ys) + "?interval=1m&range=5d", headers=H, timeout=15).json()["chart"]["result"][0]
+    q = j["indicators"]["quote"][0]
+    return {t: (o, h, l, c, v or 0) for t, o, h, l, c, v in zip(j["timestamp"], q["open"], q["high"], q["low"], q["close"], q["volume"])}, j["meta"].get("gmtoffset", 19800)
+
+
+def sg_bars(idx, etf, off):
+    """1-min index bars -> 3-min bars (09:15 buckets). Volume comes from the matching ETF (index itself has no volume)."""
+    out = {}
+    for t in sorted(idx):
+        o, h, l, c, _ = idx[t]
+        if None in (o, h, l, c): continue
+        loc = t + off; m = (loc % 86400) // 60
+        if not 555 <= m < 930: continue
+        k = (loc // 86400, (m - 555) // 3)
+        b = out.setdefault(k, dict(day=k[0], m=555 + k[1] * 3, o=o, h=h, l=l, c=c, v=0))
+        b["h"], b["l"], b["c"] = max(b["h"], h), min(b["l"], l), c
+        b["v"] += (etf.get(t) or (0, 0, 0, 0, 0))[4]
+    return [out[k] for k in sorted(out)]
+
+
+def sg_calc(bars, atrn, mult, volm):
+    ema = atr = up1 = dn1 = None; trend, k, pv, vv = 1, 2 / 22, 0, 0
+    for i, b in enumerate(bars):
+        c = b["c"]; ema = c if ema is None else c * k + ema * (1 - k)
+        pc = bars[i - 1]["c"] if i else c
+        tr = max(b["h"] - b["l"], abs(b["h"] - pc), abs(b["l"] - pc)); atr = tr if atr is None else (atr * (atrn - 1) + tr) / atrn
+        hl2 = (b["h"] + b["l"]) / 2; u, d = hl2 - mult * atr, hl2 + mult * atr
+        if i:
+            if pc > up1: u = max(u, up1)
+            if pc < dn1: d = min(d, dn1)
+            trend = 1 if (trend == -1 and c > dn1) else -1 if (trend == 1 and c < up1) else trend
+        up1, dn1 = u, d
+        if i == 0 or b["day"] != bars[i - 1]["day"]: pv = vv = 0
+        tp = (b["h"] + b["l"] + c) / 3; pv += tp * b["v"]; vv += b["v"]
+        w = bars[max(0, i - 19):i + 1]; sv = sum(x["v"] for x in w); pw = bars[max(0, i - 20):i]
+        va = sum(x["v"] for x in pw) / len(pw) if pw else 0
+        b.update(ema=ema, st=u if trend == 1 else d, vwap=pv / vv if vv else tp, vwma=sum(x["c"] * x["v"] for x in w) / sv if sv else c, va=va, vok=bool(va and b["v"] > volm * va))
+
+
+def sg_checks(b):
+    c = b["c"]
+    return {s: [c > b["ema"] if s == "BUY" else c < b["ema"], c > b["vwap"] if s == "BUY" else c < b["vwap"], c > b["vwma"] if s == "BUY" else c < b["vwma"],
+                c > b["st"] if s == "BUY" else c < b["st"], b["vok"]] for s in ("BUY", "SELL")}
+
+
+def sg_signal(db, now, off):
+    """One signal per day: first CLOSED 3-min bar (09:31-15:00) where price is on one side of EMA21, VWAP, VWMA20, Supertrend and volume is strong."""
+    for i, b in enumerate(db):
+        end = b["m"] + 3
+        if b["day"] * 86400 + end * 60 - off > now or not 571 <= end <= 900: continue
+        ch = sg_checks(b)
+        sd = "BUY" if all(ch["BUY"]) else "SELL" if all(ch["SELL"]) else None
+        if not sd: continue
+        d = 1 if sd == "BUY" else -1; entry, sl = round(b["c"], 2), round(b["st"], 2); risk = round(abs(entry - sl), 2); tg = round(entry + d * risk, 2)
+        st, last = "OPEN", db[-1]["c"]
+        for x in db[i + 1:]:
+            if (x["l"] <= sl) if d == 1 else (x["h"] >= sl): st = "SL HIT"; break
+            if (x["h"] >= tg) if d == 1 else (x["l"] <= tg): st = "TARGET HIT"; break
+        pts = -risk if st == "SL HIT" else risk if st == "TARGET HIT" else (last - entry) * d
+        return dict(i=i, side=sd, time=f"{end // 60:02d}:{end % 60:02d}", entry=entry, sl=sl, target=tg, risk=risk, status=st, pts=round(pts, 2))
+    return None
+
+
+@app.route("/api/singhal")
+def api_sg():
+    name = request.args.get("symbol", "NIFTY").upper(); ys, es = SG.get(name, SG["NIFTY"])
+    try: atrn, mult, volm = max(2, int(request.args.get("atr", 10))), float(request.args.get("mult", 3)), float(request.args.get("vol", 1))
+    except ValueError: return jsonify(error="Chukicha input")
+    key = ("sg", name, atrn, mult, volm)
+    if _cache.get(key) and time.time() - _cache[key][0] < 20: return jsonify(_cache[key][1])
+    try:
+        with ThreadPoolExecutor(2) as ex:
+            fi, fe = ex.submit(y1m, ys), ex.submit(y1m, es)
+            idx, off = fi.result()
+            try: etf = fe.result()[0]
+            except Exception: etf = {}
+    except Exception as e:
+        return jsonify(error="Yahoo data nakarla: " + str(e)[:120])
+    bars = sg_bars(idx, etf, off)
+    if len(bars) < 30: return jsonify(error="Data kami ahe (market band / holiday?)")
+    sg_calc(bars, atrn, mult, volm)
+    now, days = time.time(), sorted({b["day"] for b in bars})
+    hist = []
+    for dk in days:
+        db = [b for b in bars if b["day"] == dk]
+        hist.append(dict(date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y"), sig=sg_signal(db, now, off), close=round(db[-1]["c"], 2), bars=len(db)))
+    tb = [b for b in bars if b["day"] == days[-1]]; last = tb[-1]; ch = sg_checks(last)
+    nowm = int((now + off) % 86400 // 60); r2 = lambda a: [round(x, 2) for x in a]
+    sig = hist[-1]["sig"]
+    out = dict(name=name, today=dict(date=hist[-1]["date"], sig=sig), checked=datetime.now(timezone(timedelta(hours=5.5))).strftime("%d %b %Y %H:%M:%S IST"), volume_proxy=bool(etf),
+               live=dict(price=round(last["c"], 2), bar=f"{last['m'] // 60:02d}:{last['m'] % 60:02d}", ema=round(last["ema"], 2), vwap=round(last["vwap"], 2), vwma=round(last["vwma"], 2), st=round(last["st"], 2),
+                         vol=last["v"], vol_avg=round(last["va"]), window=bool(571 <= nowm <= 900), buy=ch["BUY"], sell=ch["SELL"]),
+               chart=dict(t=[f"{(b['m'] + 3) // 60:02d}:{(b['m'] + 3) % 60:02d}" for b in tb], c=r2([b["c"] for b in tb]), ema=r2([b["ema"] for b in tb]), vwap=r2([b["vwap"] for b in tb]),
+                          vwma=r2([b["vwma"] for b in tb]), st=r2([b["st"] for b in tb]), sig=sig), history=hist[:-1][::-1])
+    _cache[key] = (time.time(), out)
+    return jsonify(out)
+
+
 @app.route("/api/scan")
 def api():
     cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1))
@@ -601,7 +703,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 .nr{animation:fadeUp .4s both}.nr.new td{animation:flash 3s ease}.bar{height:3px;background:var(--bd);border-radius:3px;overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--bl);width:0}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
-<nav><b class="brand">Intraday Pulse</b><a href="#" data-t="pulse" onclick="showTab('pulse');return false">Pulse &amp; Index</a><a href="#" data-t="scan" onclick="showTab('scan');return false">Stock Scanner</a><a href="#" data-t="news" onclick="showTab('news');return false">News</a><a href="#" data-t="comm" onclick="showTab('comm');return false">Commodities</a><a href="#" data-t="bt" onclick="showTab('bt');return false">Backtest</a><span id="clk"></span></nav><div id="tick"><div id="tk"><span class="ti mu">Live headlines load hot ahet…</span></div></div><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
+<nav><b class="brand">Intraday Pulse</b><a href="#" data-t="pulse" onclick="showTab('pulse');return false">Pulse &amp; Index</a><a href="#" data-t="sg" onclick="showTab('sg');return false">Trade Singhal</a><a href="#" data-t="scan" onclick="showTab('scan');return false">Stock Scanner</a><a href="#" data-t="news" onclick="showTab('news');return false">News</a><a href="#" data-t="comm" onclick="showTab('comm');return false">Commodities</a><a href="#" data-t="bt" onclick="showTab('bt');return false">Backtest</a><span id="clk"></span></nav><div id="tick"><div id="tk"><span class="ti mu">Live headlines load hot ahet…</span></div></div><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
 <div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
 <div class="tab t-pulse on"><h2 id="s-pulse">Market Pulse <span id="pust" class="mu" style="font-size:12px"></span></h2><div id="pu" class="pg"><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div></div>
 <h2 id="s-index">Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
@@ -619,6 +721,14 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div class="bar"><i id="nwbar"></i></div><div id="nwsrc" style="margin-top:8px"></div><div id="nwsum" style="margin:8px 0"></div><div id="nw" class="tw"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
 </div><div class="tab t-scan"><div id="out"></div></div>
+<div class="tab t-sg"><h2 id="s-sg">Trade Singhal · NIFTY 5-STAR Buy/Sell Indicator <span class="live"><i></i>LIVE</span> <span id="sgst" class="mu" style="font-size:12px"></span></h2>
+<div class="box">Index <select id="sgsym" onchange="loadSG()"><option>NIFTY</option><option>BANKNIFTY</option></select> Supertrend ATR <input id="sgatr" type="number" value="10" style="width:60px"> × <input id="sgmul" type="number" step="0.5" value="3" style="width:60px"> Volume × avg <input id="sgvol" type="number" step="0.1" value="1" style="width:60px"> <button onclick="loadSG()">Refresh</button> <span id="sgc" class="mu"></span>
+<details open><summary><b>Plan / rules</b></summary><ul>
+<li><b>Strong BUY:</b> price &gt; EMA 21, VWAP, VWMA 20 and Supertrend, and 3-min volume above threshold. <b>Strong SELL:</b> price below all four, volume above threshold.</li>
+<li><b>Time filter:</b> signals only 09:31 AM - 03:00 PM. <b>One signal per day</b> (BUY or SELL, then no more that day).</li>
+<li><b>Stop Loss</b> = Supertrend line (yellow). <b>Target</b> = Entry ± Risk (orange), Risk = |Entry − Supertrend|, so <b>R:R = 1:1</b>.</li>
+<li>Best on NIFTY / BANKNIFTY, 3 to 15-minute charts, intraday momentum continuation.</li></ul></details></div>
+<div id="sg"><div class="sk"></div><div class="sk"></div></div></div>
 <div class="tab t-comm"><h2 id="s-comm">Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
 <p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
@@ -740,8 +850,35 @@ async function loadBr(){try{const d=await(await fetch('/api/breadth')).json();if
 setInterval(()=>{const s=Math.max(0,Math.round((bnx-Date.now())/1000));$('#brc').textContent='Next check in '+s+'s'},1000);
 loadBr();setInterval(loadBr,60000);
 const SC={Positive:'var(--g)',Negative:'var(--r)',Neutral:'var(--mu)'},sl=s=>s>0?'Positive':s<0?'Negative':'Neutral';
-function showTab(t){document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.classList.contains('t-'+t)));document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('act',a.dataset.t==t));try{history.replaceState(null,'','#'+t)}catch(e){}}
-{const h=(location.hash||'').slice(1);showTab(['pulse','scan','news','comm','bt'].includes(h)?h:'pulse')}
+let curTab='';function showTab(t){curTab=t;if(t=='sg')setTimeout(loadSG,0);document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.classList.contains('t-'+t)));document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('act',a.dataset.t==t));try{history.replaceState(null,'','#'+t)}catch(e){}}
+{const h=(location.hash||'').slice(1);showTab(['pulse','sg','scan','news','comm','bt'].includes(h)?h:'pulse')}
+function sgChart(c){const n=c.t.length;if(n<2)return '<p class="mu">Chart data n/a</p>';
+ const W=720,Hc=300,L=52,R=10,T=10,B=22,s=c.sig,all=[...c.c,...c.ema,...c.vwap,...c.vwma,...c.st];if(s)all.push(s.target);
+ const lo=Math.min(...all),hi=Math.max(...all),X=i=>L+i/(n-1)*(W-L-R),Y=v=>T+(1-(v-lo)/((hi-lo)||1))*(Hc-T-B),
+ P=(a,col,w,dash)=>`<polyline fill="none" stroke="${col}" stroke-width="${w}" ${dash?`stroke-dasharray="${dash}"`:''} points="${a.map((v,i)=>X(i).toFixed(1)+','+Y(v).toFixed(1)).join(' ')}"/>`;
+ let g='';for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4;g+=`<line x1="${L}" x2="${W-R}" y1="${Y(v)}" y2="${Y(v)}" stroke="#e2e8f0"/><text x="${L-6}" y="${Y(v)+4}" text-anchor="end" font-size="11" fill="#64748b">${v.toFixed(0)}</text>`}
+ const xs=[0,Math.floor((n-1)/2),n-1].map(i=>`<text x="${X(i)}" y="${Hc-6}" text-anchor="middle" font-size="11" fill="#64748b">${c.t[i]}</text>`).join('');
+ const mk=s?`<line x1="${X(s.i)}" x2="${W-R}" y1="${Y(s.target)}" y2="${Y(s.target)}" stroke="#f97316" stroke-width="2" stroke-dasharray="6 3"/><text x="${W-R-4}" y="${Y(s.target)-4}" text-anchor="end" font-size="11" fill="#f97316">Target ${s.target}</text>
+  <circle cx="${X(s.i)}" cy="${Y(s.entry)}" r="6" fill="${s.side=='BUY'?'#16a34a':'#dc2626'}"><title>${s.side} ${s.time} @ ${s.entry}</title></circle><text x="${X(s.i)}" y="${Y(s.entry)+(s.side=='BUY'?18:-10)}" text-anchor="middle" font-size="11" font-weight="700" fill="${s.side=='BUY'?'#16a34a':'#dc2626'}">${s.side}</text>`:'';
+ return `<svg viewBox="0 0 ${W} ${Hc}" style="width:100%;max-height:340px">${g}${P(c.vwma,'#94a3b8',1.4)}${P(c.vwap,'#14b8a6',1.6)}${P(c.ema,'#8b5cf6',1.6)}${P(c.c,'#2563eb',2)}${P(c.st,'#eab308',2.4)}${mk}${xs}</svg>
+ <div class="mu" style="text-align:center"><b style="color:#2563eb">— Price</b> · <b style="color:#8b5cf6">— EMA 21</b> · <b style="color:#14b8a6">— VWAP</b> · <b style="color:#94a3b8">— VWMA 20</b> · <b style="color:#eab308">— Supertrend = Stop Loss</b> · <b style="color:#f97316">- - Target</b></div>`}
+async function loadSG(){try{const d=await(await fetch(`/api/singhal?symbol=${$('#sgsym').value}&atr=${$('#sgatr').value}&mult=${$('#sgmul').value}&vol=${$('#sgvol').value}`)).json();
+ if(d.error){$('#sgst').textContent='· '+d.error;return}
+ const s=d.today.sig,l=d.live,nb=l.buy.filter(Boolean).length,ns=l.sell.filter(Boolean).length,star=n=>'★'.repeat(n)+'☆'.repeat(5-n),ok=b=>b?'<span class="g">✔</span>':'<span class="r">✘</span>',
+ nm=['Price vs EMA 21 ('+l.ema+')','Price vs VWAP ('+l.vwap+')','Price vs VWMA 20 ('+l.vwma+')','Price vs Supertrend ('+l.st+')','3-min volume '+l.vol.toLocaleString('en-IN')+' vs avg '+l.vol_avg.toLocaleString('en-IN')],
+ stc={'OPEN':'var(--y)','TARGET HIT':'var(--g)','SL HIT':'var(--r)'};
+ let plan;if(s){const c=s.side=='BUY'?'var(--g)':'var(--r)';plan=`<div class="box" style="border-top:4px solid ${c}"><span class="pill" style="background:${c};font-size:14px">STRONG ${s.side}</span> <span class="mu">signal at ${s.time} IST · ${d.today.date}</span> <span class="pill" style="background:${stc[s.status]}">${s.status}</span>
+  <div class="lv"><div>Entry<b>${s.entry}</b></div><div>Stop Loss (Supertrend)<b class="r">${s.sl}</b></div><div>Target (1:1)<b class="g">${s.target}</b></div><div>Risk = Reward<b>${s.risk} pts</b></div><div>${s.status=='OPEN'?'Open P&amp;L':'Result'}<b class="${cl(s.pts)}">${s.pts>0?'+':''}${s.pts} pts</b></div><div>Live Supertrend (trailing SL)<b>${l.st}</b></div></div>
+  <p class="mu">One signal per day: aaj parat navin signal yenar nahi. Entry = signal bar cha close.</p></div>`}
+ else plan=`<div class="box"><span class="pill" style="background:var(--mu);font-size:14px">NO SIGNAL YET</span> <span class="mu">${l.window?'Window open (09:31-15:00): 5 conditions ek sath jule ki signal yeil.':'Signal window (09:31-15:00 IST) baher / market band.'}</span>
+  <p style="margin-top:8px"><b>BUY stars:</b> <span class="g" style="font-size:20px">${star(nb)}</span> &nbsp; <b>SELL stars:</b> <span class="r" style="font-size:20px">${star(ns)}</span></p></div>`;
+ $('#sg').innerHTML=`<div class="two">${plan}<div class="box"><b>${d.name} ${l.price}</b> <span class="mu">(3-min bar ${l.bar})</span><table style="margin-top:8px"><tr><th>Condition</th><th>BUY</th><th>SELL</th></tr>${nm.map((t,i)=>`<tr><td>${t}</td><td>${ok(l.buy[i])}</td><td>${ok(l.sell[i])}</td></tr>`).join('')}<tr><td><b>Stars</b></td><td class="g">${star(nb)}</td><td class="r">${star(ns)}</td></tr></table></div></div>
+ <div class="box" style="margin-top:12px">${sgChart(d.chart)}</div>
+ <h2>Past days (same rules)</h2><div class="tw"><table><tr><th>Date</th><th>Signal</th><th>Time</th><th>Entry</th><th>SL</th><th>Target</th><th>Result</th></tr>${d.history.map(h=>h.sig?`<tr><td>${h.date}</td><td class="${h.sig.side=='BUY'?'g':'r'}"><b>${h.sig.side}</b></td><td>${h.sig.time}</td><td>${h.sig.entry}</td><td>${h.sig.sl}</td><td>${h.sig.target}</td><td><b style="color:${stc[h.sig.status]}">${h.sig.status}</b> (${h.sig.pts>0?'+':''}${h.sig.pts})</td></tr>`:`<tr><td>${h.date}</td><td colspan="6" class="mu">No signal</td></tr>`).join('')}</table></div>
+ ${d.volume_proxy?'':'<p class="y">ETF volume nahi milala: volume condition fail dakhel (signal yenar nahi).</p>'}
+ <p class="mu">Index la volume nasto, mhanun volume NIFTYBEES/BANKBEES ETF cha 3-min volume vaparla. 3-min bars 1-min data varun banvle. Volume threshold = pudhchya 20 bars cha average × tuza multiplier. Yahoo data thoda late asu shakto.</p>`;
+ $('#sgst').textContent='· last checked '+d.checked;sgn=Date.now()+30000}catch(e){$('#sgst').textContent='· error'}}
+let sgn=0;setInterval(()=>{if(curTab=='sg'){loadSG();}},30000);setInterval(()=>{const s=Math.max(0,Math.round((sgn-Date.now())/1000));$('#sgc').textContent=curTab=='sg'?'Next check in '+s+'s':''},1000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
