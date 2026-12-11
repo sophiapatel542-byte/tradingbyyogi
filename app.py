@@ -371,18 +371,64 @@ def api_pulse():
     return jsonify(d)
 
 
-@app.route("/api/news")
-def api_news():
-    if _cache.get("news") and time.time() - _cache["news"][0] < 30: return jsonify(_cache["news"][1])
+def news_payload():
+    if _cache.get("news") and time.time() - _cache["news"][0] < 30: return _cache["news"][1]
     pats, ist = patterns(), timezone(timedelta(hours=5.5))
     out = []
     fd, st = news_feed()
     for x in fd:
         sent, sc = senti(x["title"])
         out.append(dict(title=x["title"], link=x["link"], sentiment=sent, score=sc, stocks=([dict(symbol=x["sym"], pc=None)] if x.get("sym") else []) + [dict(symbol=s, pc=pc) for s, r, pc in pats if r.search(x["title"]) and s != x.get("sym")][:3],
-                        time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %Y %H:%M"), ago=ago(x["ts"]), src=x["src"]))
+                        time=datetime.fromtimestamp(x["ts"], ist).strftime("%d %b %Y %H:%M"), ago=ago(x["ts"]), src=x["src"], ts=x["ts"]))
     d = dict(items=out, sources=[dict(name=k, n=v[0], err=v[1]) for k, v in st.items()], checked=datetime.now(ist).strftime("%d %b %Y %H:%M:%S IST"))
     _cache["news"] = (time.time(), d)
+    return d
+
+
+@app.route("/api/news")
+def api_news(): return jsonify(news_payload())
+
+
+@app.route("/api/newstrades")
+def api_newstrades():
+    """Stocks with fresh Positive/Negative news whose price is moving the same way -> ready trade plan (entry / SL / T1-T3 / qty)."""
+    try: cap, rk = float(request.args.get("capital", 100000)), float(request.args.get("risk", 1))
+    except ValueError: return jsonify(error="Chukicha input")
+    key = ("nt", cap, rk)
+    if _cache.get(key) and time.time() - _cache[key][0] < 25: return jsonify(_cache[key][1])
+    nd, now, by = news_payload(), time.time(), {}
+    for x in nd["items"]:
+        w = (2 if now - x["ts"] < 7200 else 1 if now - x["ts"] < 43200 else .5) * (1.5 if x["src"] == "NSE Announcements" else 1)
+        for st in x["stocks"]:
+            b = by.setdefault(st["symbol"], dict(n=0, net=0, off=False, heads=[]))
+            b["n"] += 1; b["net"] += (1 if x["score"] > 0 else -1 if x["score"] < 0 else 0) * w; b["off"] = b["off"] or x["src"] == "NSE Announcements"
+            if len(b["heads"]) < 4: b["heads"].append(dict(title=x["title"], link=x["link"], sentiment=x["sentiment"], src=x["src"], ago=x["ago"]))
+    try: nf = next(x["percentChange"] for x in nse("allIndices")["data"] if x["index"] == "NIFTY 50")
+    except Exception: nf = 0
+    try: rows = {r["symbol"]: r for r in nse("equity-stockIndices", index="NIFTY 500")["data"] if not r.get("priority")}
+    except Exception: rows = {}
+    cands = sorted([(k, b) for k, b in by.items() if abs(b["net"]) >= 1], key=lambda kb: -abs(kb[1]["net"]))[:12]
+    jobs = [(k, b, rows[k]) for k, b in cands if k in rows][:8]
+    only = [dict(symbol=k, net=round(b["net"], 1), heads=b["heads"][:2]) for k, b in cands if k not in rows][:6]
+    def run(j):
+        k, b, r = j; sh = b["net"] < 0
+        try: t = analyse(r, "NEWS", nf, sh, cap, rk)
+        except Exception: return None
+        conf = r["pChange"] < 0 if sh else r["pChange"] > 0
+        am = (nf < -0.3 and not sh) or (nf > 0.3 and sh); strong = abs(b["net"]) >= 2 and conf and t["A"]
+        if not conf: v = "AVOID (price not confirming)"
+        elif t["B"] and strong:
+            v = "SHORT NOW" if sh else "BUY NOW"
+            if t["trig"] and t["trig"]["late"]: v = "LATE (wait pullback)"
+            elif not all(g[1] for g in t["gate"]): v = "BLOCKED BY RISK GATE"
+            elif am and not b["off"]: v = "WAIT FOR TRIGGER"
+        elif strong or t["A"]: v = "WAIT FOR TRIGGER"
+        else: v = "AVOID"
+        return dict(t, verdict=v, news_net=round(b["net"], 1), news_n=b["n"], official=b["off"], heads=b["heads"][:3], confirm=conf, against_mkt=am)
+    with ThreadPoolExecutor(5) as ex: trades = [t for t in ex.map(run, jobs) if t]
+    rk_ = lambda t: (0 if t["verdict"].endswith("NOW") else 1 if t["verdict"].startswith(("LATE", "BLOCKED")) else 2 if t["verdict"].startswith("WAIT") else 3, not t["confirm"], -abs(t["news_net"]))
+    d = dict(trades=sorted(trades, key=rk_), news_only=only, nifty=nf, price_ok=bool(rows), n_news=len(nd["items"]), checked=nd["checked"])
+    _cache[key] = (time.time(), d)
     return jsonify(d)
 
 
@@ -720,7 +766,9 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 </div><div class="tab t-news"><h2 id="s-news">Live Market News · NSE, Moneycontrol, ET, Mint, BS <span class="live"><i></i>LIVE</span> <span id="nwst" class="mu" style="font-size:12px"></span></h2>
 <div class="box"><button onclick="NF='all';drawNews()">All</button> <button onclick="NF='pos';drawNews()" style="background:var(--g)">Positive</button> <button onclick="NF='neg';drawNews()" style="background:var(--r)">Negative</button>
  &nbsp;<label><input type="checkbox" id="onlyst" checked style="width:auto" onchange="drawNews()"> only stock news</label> &nbsp;<span id="nwc" class="mu"></span><div class="bar"><i id="nwbar"></i></div><div id="nwsrc" style="margin-top:8px"></div><div id="nwsum" style="margin:8px 0"></div><div id="nw" class="tw"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div></div>
-</div><div class="tab t-scan"><div id="out"></div></div>
+</div><div class="tab t-scan"><h2 id="s-nt">News-driven Trade Plans <span class="live"><i></i>LIVE</span> <span id="ntst" class="mu" style="font-size:12px"></span></h2>
+<p class="mu">Jya stock chi fresh Positive/Negative news ali ani price tya dishene hallay, tyacha trade plan. Source: NSE announcements (sarvat fast) + news feeds. Next check <span id="ntc"></span></p>
+<div id="nt"><div class="sk"></div><div class="sk"></div></div><div id="out"></div></div>
 <div class="tab t-sg"><h2 id="s-sg">Trade Singhal · NIFTY 5-STAR Buy/Sell Indicator <span class="live"><i></i>LIVE</span> <span id="sgst" class="mu" style="font-size:12px"></span></h2>
 <div class="box">Index <select id="sgsym" onchange="loadSG()"><option>NIFTY</option><option>BANKNIFTY</option></select> Supertrend ATR <input id="sgatr" type="number" value="10" style="width:60px"> × <input id="sgmul" type="number" step="0.5" value="3" style="width:60px"> Volume × avg <input id="sgvol" type="number" step="0.1" value="1" style="width:60px"> <button onclick="loadSG()">Refresh</button> <span id="sgc" class="mu"></span>
 <details open><summary><b>Plan / rules</b></summary><ul>
@@ -850,7 +898,7 @@ async function loadBr(){try{const d=await(await fetch('/api/breadth')).json();if
 setInterval(()=>{const s=Math.max(0,Math.round((bnx-Date.now())/1000));$('#brc').textContent='Next check in '+s+'s'},1000);
 loadBr();setInterval(loadBr,60000);
 const SC={Positive:'var(--g)',Negative:'var(--r)',Neutral:'var(--mu)'},sl=s=>s>0?'Positive':s<0?'Negative':'Neutral';
-let curTab='';function showTab(t){curTab=t;if(t=='sg')setTimeout(loadSG,0);document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.classList.contains('t-'+t)));document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('act',a.dataset.t==t));try{history.replaceState(null,'','#'+t)}catch(e){}}
+let curTab='';function showTab(t){curTab=t;if(t=='sg')setTimeout(loadSG,0);if(t=='scan')setTimeout(loadNT,0);document.querySelectorAll('.tab').forEach(e=>e.classList.toggle('on',e.classList.contains('t-'+t)));document.querySelectorAll('nav a').forEach(a=>a.classList.toggle('act',a.dataset.t==t));try{history.replaceState(null,'','#'+t)}catch(e){}}
 {const h=(location.hash||'').slice(1);showTab(['pulse','sg','scan','news','comm','bt'].includes(h)?h:'pulse')}
 function sgChart(c){const n=c.t.length;if(n<2)return '<p class="mu">Chart data n/a</p>';
  const W=720,Hc=300,L=52,R=10,T=10,B=22,s=c.sig,all=[...c.c,...c.ema,...c.vwap,...c.vwma,...c.st];if(s)all.push(s.target);
@@ -879,6 +927,17 @@ async function loadSG(){try{const d=await(await fetch(`/api/singhal?symbol=${$('
  <p class="mu">Index la volume nasto, mhanun volume NIFTYBEES/BANKBEES ETF cha 3-min volume vaparla. 3-min bars 1-min data varun banvle. Volume threshold = pudhchya 20 bars cha average × tuza multiplier. Yahoo data thoda late asu shakto.</p>`;
  $('#sgst').textContent='· last checked '+d.checked;sgn=Date.now()+30000}catch(e){$('#sgst').textContent='· error'}}
 let sgn=0;setInterval(()=>{if(curTab=='sg'){loadSG();}},30000);setInterval(()=>{const s=Math.max(0,Math.round((sgn-Date.now())/1000));$('#sgc').textContent=curTab=='sg'?'Next check in '+s+'s':''},1000);
+async function loadNT(){try{const d=await(await fetch(`/api/newstrades?capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
+ if(d.error){$('#ntst').textContent='· '+d.error;return}
+ const pc=s=>`<span class="pill sm" style="background:${SC[s]}">${s}</span>`,hl=h=>h.map(n=>`<li>${pc(n.sentiment)} <a href="${n.link}" target="_blank" rel="noopener">${n.title}</a> <span class="mu">${n.src} · ${n.ago}</span></li>`).join('');
+ $('#nt').innerHTML=(d.trades.length?d.trades.map(t=>{const sh=t.side=='SHORT',pos=t.news_net>0;return `<div class="box" style="margin-bottom:12px;border-left:4px solid ${pos?'var(--g)':'var(--r)'}">
+  <div class="row"><b style="font-size:16px">${t.symbol}</b> <span class="mu">${t.name}</span> <span class="pill" style="background:${sh?'var(--r)':'var(--g)'}">${t.side}</span> <span class="pill" style="background:${col(t.verdict)}">${t.verdict}</span></div>
+  <p>News: ${pc(pos?'Positive':'Negative')} <span class="mu">net ${t.news_net} · ${t.news_n} headline${t.news_n>1?'s':''}${t.official?' · <b>NSE official</b>':''}</span> · Price ₹${t.ltp} <b class="${cl(t.pchange)}">${t.pchange}%</b> ${t.confirm?'<span class="g">✔ price confirms news</span>':'<span class="r">✘ price not confirming</span>'}${t.against_mkt?' · <span class="y">⚠ against market (Nifty '+d.nifty+'%)</span>':''}</p>
+  ${t.verdict.startsWith('AVOID')?'':`<div class="lv"><div>Entry ${t.trig?'(triggered)':'(break level)'}<b>₹${t.entry}</b></div><div>Stop Loss<b class="r">₹${t.sl}</b></div><div>T1 (1:1.5)<b class="g">₹${t.targets[0]}</b></div><div>T2 (1:2)<b class="g">₹${t.targets[1]}</b></div><div>T3 (1:3)<b class="g">₹${t.targets[2]}</b></div><div>Qty<b>${t.qty}</b>risk/sh ₹${t.risk_per_share}</div></div>`}
+  <p class="mu">VWAP ${t.A?'✔':'✘'} · ORB ${t.orb_status} · Volume ${t.vr??'n/a'}x · Options ${t.op?t.op.label:'n/a'} · Score ${t.score}/7 · Risk gate: ${t.gate.map(g=>`<span class="${g[1]?'g':'r'}">${g[1]?'✔':'✘'} ${g[0]}</span>`).join(' · ')}</p><ul>${hl(t.heads)}</ul></div>`}).join(''):`<p class="mu">${d.price_ok?'Aaj konta stock fresh Positive/Negative news sobat nahi (kinva news stocks NIFTY 500 baher ahet).':'NSE price data nahi milala, trade plan banu shakat nahi.'}</p>`)
+  +(d.news_only.length?`<details><summary class="mu">Price data nasleli news stocks (${d.news_only.length})</summary>${d.news_only.map(o=>`<p><b>${o.symbol}</b> net ${o.net}<ul>${hl(o.heads)}</ul></p>`).join('')}</details>`:'');
+ $('#ntst').textContent='· last checked '+d.checked;ntn=Date.now()+60000}catch(e){$('#ntst').textContent='· error'}}
+let ntn=0;setInterval(()=>{if(curTab=='scan')loadNT()},60000);setInterval(()=>{const s=Math.max(0,Math.round((ntn-Date.now())/1000));$('#ntc').textContent=curTab=='scan'?s+'s':''},1000);
 function render(d){const bu=d.bias=='BULLISH',be=d.bias=='BEARISH';
  let h=`<h2>Stage 1: Market Sentiment (Bullish vs. Bearish)</h2><div class="two">
  <div class="reg bu ${bu?'on':''}"><b>BULLISH MARKET REGIME${bu?'<span class="tag" style="background:var(--g)">TODAY</span>':''}</b>Nifty 50 &amp; Bank Nifty up, green sectors dominate.<br>Directive: <b>Long-only</b>. Scan top 2 green sectors. Avoid short selling.</div>
