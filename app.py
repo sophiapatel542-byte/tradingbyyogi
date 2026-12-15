@@ -5,7 +5,7 @@ Run:  pip install flask requests
 Open: http://localhost:5000
 Educational tool only. Not SEBI-registered advice. NSE endpoints are unofficial.
 """
-import os, csv, io, math, re, email.utils, random, time, urllib.parse as up
+import os, csv, io, math, statistics, re, email.utils, random, time, urllib.parse as up
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from flask import Flask, jsonify, request, Response
@@ -43,15 +43,17 @@ def warm():
 
 
 def nse(path, **params):
+    if time.time() < _down[0]: raise RuntimeError("NSE skipped (recently blocked)")
     if time.time() - _t[0] > 240: warm()
     r = None
     for _ in range(3):
         try:
             r = S.get("https://www.nseindia.com/api/" + path, params=params, timeout=12)
-            if r.status_code == 200: return r.json()
+            if r.status_code == 200: _down[0] = 0; return r.json()
         except (requests.RequestException, ValueError):
             pass
         warm()
+    _down[0] = time.time() + (60 if ist()[2] else 900)
     code = r.status_code if r is not None else "no response"
     raise RuntimeError(f"NSE ne data nakarla ({path}, status {code}). " + ("NSE ne ha server IP block kela asava, PC var chalva." if code in (401, 403) else "Thoda velane retry kar."))
 
@@ -92,7 +94,7 @@ def hist(sym):
         l = rows[-1]; H, L, C = l["CH_TRADE_HIGH_PRICE"], l["CH_TRADE_LOW_PRICE"], l["CH_CLOSING_PRICE"]; p = (H + L + C) / 3
         return dict(cl=[r["CH_CLOSING_PRICE"] for r in rows[-21:]], avg=sum(v) / len(v), piv=dict(s2=tick(p - (H - L)), s1=tick(2 * p - H), p=tick(p), r1=tick(2 * p - L), r2=tick(p + (H - L))))
     except Exception:
-        return None
+        return hist_y(sym)
 
 
 def options(sym, idx=False):
@@ -113,10 +115,69 @@ def options(sym, idx=False):
         return None
 
 
-def ybars(ys):
+FO_STATIC = ("RELIANCE TCS HDFCBANK ICICIBANK INFY SBIN BHARTIARTL ITC LT KOTAKBANK AXISBANK HINDUNILVR BAJFINANCE MARUTI SUNPHARMA TATAMOTORS TATASTEEL NTPC POWERGRID ONGC COALINDIA ASIANPAINT ULTRACEMCO TITAN "
+             "WIPRO HCLTECH TECHM JSWSTEEL HINDALCO VEDL ADANIENT ADANIPORTS M&M BAJAJFINSV NESTLEIND DRREDDY CIPLA DIVISLAB EICHERMOT GRASIM HEROMOTOCO BPCL IOC GAIL SBILIFE HDFCLIFE INDUSINDBK TATACONSUM APOLLOHOSP "
+             "BRITANNIA SHRIRAMFIN BEL HAL TRENT DLF PNB BANKBARODA CANBK FEDERALBNK IDFCFIRSTB YESBANK AUBANK RECLTD PFC IRCTC SAIL NMDC JINDALSTEL TATAPOWER PERSISTENT COFORGE MPHASIS LUPIN AUROPHARMA BIOCON TORNTPHARM "
+             "ALKEM ZYDUSLIFE GODREJCP DABUR MARICO COLPAL PIDILITIND HAVELLS VOLTAS BHEL SIEMENS ABB CUMMINSIND POLYCAB DIXON INDIGO CHOLAFIN BAJAJ-AUTO TVSMOTOR ASHOKLEY BOSCHLTD MOTHERSON BALKRISHIND APOLLOTYRE "
+             "PAYTM NYKAA POLICYBZR JIOFIN LICI DMART HINDPETRO PETRONET OIL IGL MGL UPL PIIND SRF DEEPAKNTR TATACHEM AMBUJACEM ACC SHREECEM DALBHARAT PAGEIND JUBLFOOD TATACOMM IDEA NAUKRI CONCOR LODHA OBEROIRLTY "
+             "GODREJPROP MUTHOOTFIN MANAPPURAM LICHSGFIN BANDHANBNK RBLBANK SUNTV NATIONALUM HINDCOPPER ETERNAL ZOMATO").split()
+_yc, _down = {}, [0]
+
+
+def yfetch(ys):
+    if ys in _yc and time.time() - _yc[ys][0] < 20: return _yc[ys][1]
     j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(ys) + "?interval=5m&range=1d", headers=H, timeout=8).json()["chart"]["result"][0]
     off, q = j["meta"].get("gmtoffset", 19800), j["indicators"]["quote"][0]
-    return [dict(t=t, m=((t + off) % 86400) // 60, h=h, l=l, c=c, v=v or 0) for t, h, l, c, v in zip(j["timestamp"], q["high"], q["low"], q["close"], q["volume"]) if None not in (h, l, c)]
+    r = ([dict(t=t, m=((t + off) % 86400) // 60, h=h, l=l, c=c, v=v or 0) for t, h, l, c, v in zip(j["timestamp"], q["high"], q["low"], q["close"], q["volume"]) if None not in (h, l, c)], j["meta"])
+    _yc[ys] = (time.time(), r)
+    return r
+
+
+def ybars(ys): return yfetch(ys)[0]
+
+
+def row_for(k, fo):
+    """NSE row if we have it, else build the same fields from Yahoo (used when NSE blocks the server)."""
+    r = fo.get(k)
+    if r: return r
+    if k not in fo: return None
+    try:
+        bars, m = yfetch(k + ".NS"); px = m["regularMarketPrice"]; prev = m.get("chartPreviousClose") or m.get("previousClose") or px
+        return dict(symbol=k, lastPrice=round(px, 2), pChange=round((px - prev) / prev * 100, 2), totalTradedVolume=m.get("regularMarketVolume") or sum(b["v"] for b in bars))
+    except Exception:
+        return None
+
+
+def hist_y(sym):
+    try:
+        j = requests.get("https://query1.finance.yahoo.com/v8/finance/chart/" + up.quote(sym + ".NS") + "?interval=1d&range=3mo", headers=H, timeout=10).json()["chart"]["result"][0]
+        q, off = j["indicators"]["quote"][0], j["meta"].get("gmtoffset", 19800); today = int((time.time() + off) // 86400)
+        rows = [(h, l, c, v or 0) for t, h, l, c, v in zip(j["timestamp"], q["high"], q["low"], q["close"], q["volume"]) if None not in (h, l, c) and (t + off) // 86400 < today]
+        H_, L_, C_, _ = rows[-1]; p = (H_ + L_ + C_) / 3
+        return dict(cl=[r[2] for r in rows[-21:]], avg=sum(r[3] for r in rows[-20:]) / len(rows[-20:]), piv=dict(s2=tick(p - (H_ - L_)), s1=tick(2 * p - H_), p=tick(p), r1=tick(2 * p - L_), r2=tick(p + (H_ - L_))), closes=[r[2] for r in rows])
+    except Exception:
+        return None
+
+
+def opt_model(sym, spot, t, sh, cap, rk, lot):
+    """When the NSE option chain is not reachable: estimate ATM premium with Black-Scholes using the stock's 30-day realised volatility. Strike and expiry are approximate."""
+    h = hist_y(sym) or {}; cl = h.get("closes") or []
+    rets = [math.log(cl[i] / cl[i - 1]) for i in range(max(1, len(cl) - 30), len(cl))]
+    iv = min(max(statistics.pstdev(rets) * math.sqrt(252) * 1.05, 0.15), 0.8) if len(rets) > 5 else 0.3
+    step = 2.5 if spot < 100 else 5 if spot < 250 else 10 if spot < 1000 else 20 if spot < 2000 else 50 if spot < 5000 else 100
+    K = round(spot / step) * step; ist_ = timezone(timedelta(hours=5.5)); nw = datetime.now(ist_)
+    def lastTue(y, m):
+        d = datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=ist_) - timedelta(days=1)
+        while d.weekday() != 1: d -= timedelta(days=1)
+        return d.replace(hour=15, minute=30)
+    ex = lastTue(nw.year, nw.month)
+    if (ex.date() - nw.date()).days < 2: ex = lastTue(nw.year + (nw.month == 12), nw.month % 12 + 1)
+    T = max((ex - nw).total_seconds(), 3600) / (365 * 86400); call = not sh; p0, dl = bs(spot, K, T, iv, call)
+    lp = lambda x: round(max(0.05, bs(x, K, T * 0.995, iv, call)[0]), 2)
+    ep, sp, tp = lp(t["entry"]), lp(t["sl"]), [lp(x) for x in t["targets"]]; lot = lot or lot_size(sym, ex.strftime("%d-%b-%Y")); ru = max(ep - sp, 0.05); lots = int(cap * rk / 100 / (lot * ru)) if lot else None
+    return dict(type="CE" if call else "PE", strike=K, expiry=ex.strftime("%d-%b-%Y"), dte=(ex.date() - nw.date()).days, lot=lot, ltp=round(p0, 2), iv=round(iv * 100, 1), delta=round(dl, 2), entry=ep, sl=sp, targets=tp,
+                gain=[round((x - ep) / ep * 100) for x in tp], loss=round((sp - ep) / ep * 100), lots=lots, allow=round(cap * rk / 100), cost=round(ep * lot * max(lots or 1, 1)) if lot else None,
+                maxloss=round(ru * lot * (lots or 1)) if lot else None, spread=None, oi=None, vol=None, theta_warn=(ex.date() - nw.date()).days <= 3, chain=[], estimated=True)
 
 
 def ist():
@@ -155,11 +216,14 @@ def make_plan(o, side, ltp, vwap, capital, risk_pct, nowm, open_):
 
 def analyse(s, sec_name, sec_pc, short, capital, risk_pct):
     sym, ltp = s["symbol"], s["lastPrice"]
-    q = nse("quote-equity", symbol=sym)
-    vwap = q["priceInfo"].get("vwap") or ltp
-    name = q.get("info", {}).get("companyName", sym)
     side = "SHORT" if short else "BUY"; now, nowm, open_ = ist()
-    try: o = orb(ybars(sym + ".NS"), now, nowm, open_)
+    try: bars = ybars(sym + ".NS")
+    except Exception: bars = []
+    try:
+        q = nse("quote-equity", symbol=sym); vwap = q["priceInfo"].get("vwap") or ltp; name = q.get("info", {}).get("companyName", sym)
+    except Exception:
+        vv = sum(b["v"] for b in bars); vwap = sum((b["h"] + b["l"] + b["c"]) / 3 * b["v"] for b in bars) / vv if vv else ltp; name = sym
+    try: o = orb(bars, now, nowm, open_)
     except Exception: o = None
     t = o and o["trig"] and o["trig"]["side"] == side and o["trig"]
     st = "NO DATA" if not o else "TRIGGERED" if t else "OPPOSITE BREAK" if o["trig"] else "EXPIRED" if o["expired"] else "WAITING"
@@ -741,6 +805,7 @@ def fo_rows():
     if _fo["r"] and time.time() - _fo["t"] < 60: return _fo["r"]
     try: r = {x["symbol"]: x for x in nse("equity-stockIndices", index="SECURITIES IN F&O")["data"] if not x.get("priority")}
     except Exception: r = _fo["r"]
+    if not r: r = {x: None for x in FO_STATIC}
     _fo.update(t=time.time(), r=r); return r
 
 
@@ -775,13 +840,15 @@ def nverdict(t, b, conf, am, sh):
 def api_fonews():
     if _cache.get("fo") and time.time() - _cache["fo"][0] < 25: return jsonify(_cache["fo"][1])
     nd, fo = news_payload(), fo_rows(); by = agg_news(nd["items"]); nf = nifty_pc(); stocks = []
-    for k, b in sorted([(k, b) for k, b in by.items() if abs(b["net"]) >= 1 and (k in fo or not fo)], key=lambda kb: -abs(kb[1]["net"]))[:5]:
-        r, sh = fo.get(k), b["net"] < 0
+    cands = sorted([(k, b) for k, b in by.items() if abs(b["net"]) >= 1 and k in fo], key=lambda kb: -abs(kb[1]["net"]))[:5]
+    with ThreadPoolExecutor(5) as ex: rws = list(ex.map(lambda kb: row_for(kb[0], fo), cands))
+    for (k, b), r in zip(cands, rws):
+        sh = b["net"] < 0
         conf = ((r["pChange"] < 0) if sh else (r["pChange"] > 0)) if r else None; am = (nf < -0.3 and not sh) or (nf > 0.3 and sh)
         stocks.append(dict(symbol=k, ltp=r and r["lastPrice"], pchange=r and r["pChange"], net=round(b["net"], 1), n=b["n"], official=b["off"], direction="PUT" if sh else "CALL",
                            confirm=conf, against_mkt=am, stars=int(1 + (abs(b["net"]) >= 2) + b["off"] + bool(conf) + (not am)), head=b["heads"][0]))
-    items = [dict(x, fo=[s["symbol"] for s in x["stocks"] if s["symbol"] in fo or not fo]) for x in nd["items"]]
-    d = dict(stocks=stocks, items=[x for x in items if x["fo"]][:60], fo_ok=bool(fo), nifty=nf, checked=nd["checked"])
+    items = [dict(x, fo=[s["symbol"] for s in x["stocks"] if s["symbol"] in fo]) for x in nd["items"]]
+    d = dict(stocks=stocks, items=[x for x in items if x["fo"]][:60], fo_ok=any(fo.values()), nifty=nf, checked=nd["checked"])
     _cache["fo"] = (time.time(), d)
     return jsonify(d)
 
@@ -791,10 +858,10 @@ def api_foplan():
     sym = re.sub(r"[^A-Z0-9&\-]", "", request.args.get("symbol", "").upper())
     try: cap, rk = float(request.args.get("capital", 100000)), float(request.args.get("risk", 1))
     except ValueError: return jsonify(error="Chukicha input")
-    key = ("fp", sym, cap, rk)
+    key = ("fp", sym, cap, rk, request.args.get("lot"))
     if _cache.get(key) and time.time() - _cache[key][0] < 20: return jsonify(_cache[key][1])
-    row = fo_rows().get(sym)
-    if not row: return jsonify(error=f"{sym}: F&O list madhe nahi kinva NSE data nahi milala.")
+    fo = fo_rows(); row = row_for(sym, fo); lot_in = request.args.get("lot", type=int)
+    if not row: return jsonify(error=f"{sym}: F&O list madhe nahi kinva price data nahi milala.")
     b = agg_news(news_payload()["items"]).get(sym) or dict(n=0, net=0, off=False, heads=[])
     nf = nifty_pc(); sh = b["net"] < 0 if b["net"] else row["pChange"] < 0
     try: t = analyse(row, "F&O NEWS", nf, sh, cap, rk)
@@ -814,14 +881,21 @@ def api_foplan():
         T = max((datetime.strptime(exp, "%d-%b-%Y").replace(hour=15, minute=30, tzinfo=ist_) - nw).total_seconds(), 3600) / (365 * 86400)
         K = ks[ai]; p0, dl = bs(spot, K, T, iv or 0.3, call)
         lp = lambda x: round(max(0.05, prem + bs(x, K, T * 0.995, iv or 0.3, call)[0] - p0), 2)
-        ep, sp, tp = lp(t["entry"]), lp(t["sl"]), [lp(x) for x in t["targets"]]; lot = lot_size(sym, exp); ru = max(ep - sp, 0.05)
+        ep, sp, tp = lp(t["entry"]), lp(t["sl"]), [lp(x) for x in t["targets"]]; lot = lot_in or lot_size(sym, exp); ru = max(ep - sp, 0.05)
         lots = int(cap * rk / 100 / (lot * ru)) if lot else None; bid, ask = leg.get("bidprice") or 0, leg.get("askPrice") or 0
         out["opt"] = dict(type=ty, strike=K, expiry=exp, dte=dte(exp), lot=lot, ltp=round(prem, 2), iv=round(iv * 100, 1), delta=round(dl, 2), entry=ep, sl=sp, targets=tp, gain=[round((x - ep) / ep * 100) for x in tp], loss=round((sp - ep) / ep * 100),
                           lots=lots, allow=round(cap * rk / 100), cost=round(ep * lot * max(lots or 1, 1)) if lot else None, maxloss=round(ru * lot * (lots or 1)) if lot else None, spread=round((ask - bid) / ask * 100, 1) if ask and bid else None,
                           oi=leg.get("openInterest"), vol=leg.get("totalTradedVolume"), theta_warn=dte(exp) <= 3,
                           chain=[dict(k=ks[i], ce=(rows[i].get("CE") or {}).get("lastPrice"), pe=(rows[i].get("PE") or {}).get("lastPrice"), coi=(rows[i].get("CE") or {}).get("openInterest"), poi=(rows[i].get("PE") or {}).get("openInterest"), atm=i == ai) for i in range(max(0, ai - 2), min(len(ks), ai + 3))])
     except Exception as e:
-        out["opt_error"] = "Option chain nahi milali: " + str(e)[:80]
+        out["opt_error"] = "NSE option chain nahi milali (" + str(e)[:60] + ")"
+    out["source"] = "NSE live (option chain)" if out["opt"] else "Yahoo price + model premium (NSE n/a)"
+    if not out["opt"]:
+        try: out["opt"] = opt_model(sym, row["lastPrice"], t, sh, cap, rk, lot_in)
+        except Exception as e: out["opt_error"] += " | model fail: " + str(e)[:60]
+    elif lot_in and not out["opt"]["lot"]: out["opt"]["lot"] = lot_in
+    out["orb"] = dict(status=t["orb_status"], orh=t["orh"], orl=t["orl"], mid=t["mid"]); out["vwap"] = t["vwap"]; out["market_open"] = ist()[2]
+    if not out["market_open"] and not v.startswith("AVOID"): out["action"] = f"MARKET BAND: next session {'PUT' if sh else 'CALL'} plan (reference levels)"
     _cache[key] = (time.time(), out)
     return jsonify(out)
 
@@ -906,7 +980,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 <div id="sg"><div class="sk"></div><div class="sk"></div></div></div>
 <div class="tab t-fo"><h2 id="s-fo">Stock Options · News-driven Call / Put <span class="live"><i></i>LIVE</span> <span id="fost" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">Zee Business, CNBC-TV18 / Awaaz, Moneycontrol, INDmoney, ET, Mint, NSE announcements chya news madhun <b>F&amp;O stocks</b>. Stock var click kara = Call/Put trade plan (strike, premium entry, SL, T1-T3, lots). Next check <span id="foc"></span></p>
-<div id="fo"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div id="fopl" style="margin-top:14px"></div></div>
+<div class="mu" style="margin:6px 0">Lot size (auto nahi milala tar broker madhun tak): <input id="folot" type="number" style="width:80px" onchange="loadFOPlan()"></div><div id="fo"><div class="sk"></div><div class="sk"></div><div class="sk"></div></div><div id="fopl" style="margin-top:14px"></div></div>
 <div class="tab t-comm"><h2 id="s-comm">Commodities: Gold, Silver &amp; Crude Oil <span id="cmst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">International futures (USD), news refresh every 2 min · <span id="cmc"></span></p><div id="cm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px"></div>
 <p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
@@ -1069,24 +1143,26 @@ async function loadNT(){try{const d=await(await fetch(`/api/newstrades?capital=$
   +(d.news_only.length?`<details><summary class="mu">Price data nasleli news stocks (${d.news_only.length})</summary>${d.news_only.map(o=>`<p><b>${o.symbol}</b> net ${o.net}<ul>${hl(o.heads)}</ul></p>`).join('')}</details>`:'');
  $('#ntst').textContent='· last checked '+d.checked;ntn=Date.now()+60000}catch(e){$('#ntst').textContent='· error'}}
 let ntn=0;setInterval(()=>{if(curTab=='scan')loadNT()},60000);setInterval(()=>{const s=Math.max(0,Math.round((ntn-Date.now())/1000));$('#ntc').textContent=curTab=='scan'?s+'s':''},1000);
+const howto=d=>{const sp=d.spot,o=d.opt,call=d.direction=='CALL',nm=o?`${d.symbol} ${o.strike} ${o.type}`:(call?'CALL':'PUT'),ob=d.orb||{};
+ return `<div class="box" style="background:#f8fafc;margin:8px 0"><b>Kasa trade karaycha (${d.market_open?'live':'market band: reference plan, next session sathi'}):</b><ol style="margin:6px 0 0;padding-left:18px"><li><b>Entry:</b> ${d.symbol} chi 5-min candle <b>₹${sp.entry} chya ${call?'varti':'khali'} close</b> jhali ki <b>${nm}</b> buy kara${o?` (premium ~₹${o.entry})`:''}. ORB: ${ob.status||'n/a'} (OR High ${ob.orh??'-'} / Low ${ob.orl??'-'}).</li><li><b>Stop Loss:</b> stock ₹${sp.sl} chya ${call?'khali':'varti'} geli tar bahar${o?` (option premium ~₹${o.sl}, ${o.loss}%)`:''}.</li><li><b>Targets:</b> T1 ₹${sp.targets[0]} (50% book + SL entry var), T2 ₹${sp.targets[1]}, T3 ₹${sp.targets[2]}${o?` → premium ~₹${o.targets[0]} / ₹${o.targets[1]} / ₹${o.targets[2]}`:''}.</li><li>VWAP ₹${d.vwap} ${call?'chya varti':'chya khali'} asel tevha ch trade ghya; 14:30 nantar navin entry nako.</li></ol></div>`};
 let FOSEL='',fon=0;const star=n=>'★'.repeat(n)+'☆'.repeat(5-n),fpc=s=>`<span class="pill sm" style="background:${SC[s]}">${s}</span>`;
 async function loadFO(){try{const d=await(await fetch('/api/fonews')).json();if(d.error){$('#fost').textContent='· '+d.error;return}
  $('#fo').innerHTML=(d.stocks.length?`<div class="pg">${d.stocks.map(s=>{const c=s.direction=='CALL'?'var(--g)':'var(--r)';return `<div class="box" style="cursor:pointer;border-top:4px solid ${c}" onclick="pickFO('${s.symbol}')"><b style="font-size:16px">${s.symbol}</b> ${s.ltp?`₹${s.ltp} <b class="${cl(s.pchange)}">${s.pchange}%</b>`:''}<br><span class="pill" style="background:${c}">${s.direction=='CALL'?'▲ CALL (CE)':'▼ PUT (PE)'}</span> <span style="color:#eab308">${star(s.stars)}</span>
   <p class="mu" style="margin:6px 0">${fpc(s.net>0?'Positive':'Negative')} net ${s.net} · ${s.n} news${s.official?' · NSE official':''}${s.confirm===false?' · <span class="r">price not confirming</span>':''}${s.against_mkt?' · ⚠ against market':''}</p><div style="font-size:12px">${s.head.title} <span class="mu">${s.head.src} · ${s.head.ago}</span></div><div class="mu" style="margin-top:6px">Click: trade plan →</div></div>`}).join('')}</div>`:'<p class="mu">Aaj F&amp;O stock chi fresh Positive/Negative news nahi.</p>')
  +`<h3 style="margin:18px 0 6px;font-size:15px">F&amp;O stocks chya latest news</h3><div class="tw"><table><tr><th>Time</th><th>Stock</th><th>Sentiment</th><th>Headline</th></tr>${d.items.map(x=>`<tr class="nr"><td class="mu">${x.time}<br>${x.ago}</td><td>${x.fo.map(f=>`<span class="chip" style="cursor:pointer" onclick="pickFO('${f}')"><b>${f}</b></span>`).join('')}</td><td>${fpc(x.sentiment)}</td><td><a href="${x.link}" target="_blank" rel="noopener">${x.title}</a><br><span class="mu">${x.src}</span></td></tr>`).join('')}</table></div>`;
- $('#fost').textContent='· last checked '+d.checked+' · Nifty '+d.nifty+'%'+(d.fo_ok?'':' · NSE F&O list nahi');fon=Date.now()+60000;if(FOSEL)loadFOPlan()}catch(e){$('#fost').textContent='· error'}}
+ $('#fost').textContent='· last checked '+d.checked+' · Nifty '+d.nifty+'%'+(d.fo_ok?' · NSE live':' · NSE n/a → Yahoo + static F&O list');fon=Date.now()+60000;if(FOSEL)loadFOPlan()}catch(e){$('#fost').textContent='· error'}}
 function pickFO(s){FOSEL=s;$('#fopl').innerHTML='<div class="sk"></div><div class="sk"></div>';loadFOPlan();const e=$('#fopl');if(e.scrollIntoView)e.scrollIntoView({behavior:'smooth',block:'start'})}
-async function loadFOPlan(){if(!FOSEL)return;try{const d=await(await fetch(`/api/foplan?symbol=${encodeURIComponent(FOSEL)}&capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
+async function loadFOPlan(){if(!FOSEL)return;try{const d=await(await fetch(`/api/foplan?symbol=${encodeURIComponent(FOSEL)}&capital=${$('#cap').value}&risk=${$('#rk').value}&lot=${$('#folot').value||''}`)).json();
  if(d.error){$('#fopl').innerHTML=`<div class="box"><b>${FOSEL}</b><p class="y">${d.error}</p></div>`;return}
  const o=d.opt,c=d.direction=='CALL'?'var(--g)':'var(--r)',sp=d.spot,show=!d.verdict.startsWith('AVOID');
- $('#fopl').innerHTML=`<div class="box" style="border-top:4px solid ${c}"><div class="row"><b style="font-size:18px">${d.symbol}</b> <span class="mu">${d.name}</span> <span class="pill" style="background:${c}">${d.direction=='CALL'?'▲ CALL (CE)':'▼ PUT (PE)'}</span> <span class="pill" style="background:${col(d.verdict)}">${d.action}</span></div>
+ $('#fopl').innerHTML=`<div class="box" style="border-top:4px solid ${c}"><div class="row"><b style="font-size:18px">${d.symbol}</b> <span class="mu">${d.name}</span> <span class="pill" style="background:${c}">${d.direction=='CALL'?'▲ CALL (CE)':'▼ PUT (PE)'}</span> <span class="pill" style="background:${col(d.verdict)}">${d.action}</span> <span class="chip">${d.source}</span></div>
  <p>Spot ₹${d.ltp} <b class="${cl(d.pchange)}">${d.pchange}%</b> · News ${fpc(d.net>0?'Positive':d.net<0?'Negative':'Neutral')} net ${d.net} · ${d.confirm?'<span class="g">✔ price confirms</span>':'<span class="r">✘ price not confirming</span>'}${d.against_mkt?' · <span class="y">⚠ against market</span>':''} · PCR ${d.pcr??'n/a'} · Max Pain ${d.maxpain??'n/a'}</p>
- ${show?`<b>Stock (spot) levels</b><div class="lv"><div>Entry<b>₹${sp.entry}</b></div><div>Stop Loss<b class="r">₹${sp.sl}</b></div><div>T1 (1:1.5)<b class="g">₹${sp.targets[0]}</b></div><div>T2 (1:2)<b class="g">₹${sp.targets[1]}</b></div><div>T3 (1:3)<b class="g">₹${sp.targets[2]}</b></div></div>
- ${o?`<b>Option: ${d.symbol} ${o.strike} ${o.type}</b> <span class="mu">expiry ${o.expiry} (${o.dte} days) · lot ${o.lot??'n/a'} · LTP ₹${o.ltp} · IV ${o.iv}% · delta ${o.delta}</span>
+ ${show?`${howto(d)}<b>Stock (spot) levels</b><div class="lv"><div>Entry<b>₹${sp.entry}</b></div><div>Stop Loss<b class="r">₹${sp.sl}</b></div><div>T1 (1:1.5)<b class="g">₹${sp.targets[0]}</b></div><div>T2 (1:2)<b class="g">₹${sp.targets[1]}</b></div><div>T3 (1:3)<b class="g">₹${sp.targets[2]}</b></div></div>
+ ${o?`${o.estimated?'<p class="y">⚠ NSE option chain nahi milali: premium model (realised volatility) ne estimate kela; strike ani expiry approx ahet. Broker madhe real strike/premium verify kara.</p>':''}<b>Option: ${d.symbol} ${o.strike} ${o.type}</b> <span class="mu">expiry ${o.expiry} (${o.dte} days) · lot ${o.lot??'n/a'} · LTP ₹${o.ltp} · IV ${o.iv}% · delta ${o.delta}</span>
  <div class="lv"><div>Buy at (premium)<b>₹${o.entry}</b></div><div>Stop Loss premium<b class="r">₹${o.sl}</b><span class="r">${o.loss}%</span></div><div>T1 premium<b class="g">₹${o.targets[0]}</b><span class="g">+${o.gain[0]}%</span></div><div>T2 premium<b class="g">₹${o.targets[1]}</b><span class="g">+${o.gain[1]}%</span></div><div>T3 premium<b class="g">₹${o.targets[2]}</b><span class="g">+${o.gain[2]}%</span></div>
  <div>Lots<b>${o.lots??'n/a'}</b>${o.lots===0?`<span class="r">1 lot risk ₹${(o.maxloss||0).toLocaleString('en-IN')} &gt; tuza max loss ₹${o.allow.toLocaleString('en-IN')}</span>`:o.cost?`cost ₹${o.cost.toLocaleString('en-IN')}`:''}</div><div>Max loss<b class="r">${o.maxloss?'₹'+o.maxloss.toLocaleString('en-IN'):'n/a'}</b></div></div>
  <p class="mu">${o.theta_warn?'<span class="y">⚠ Expiry javal ahe: theta (time decay) jast.</span> ':''}${o.spread!=null?'Bid-ask spread '+o.spread+'%'+(o.spread>5?' <span class="r">(jast, liquidity kami)</span>':'')+' · ':''}OI ${(o.oi||0).toLocaleString('en-IN')} · Volume ${(o.vol||0).toLocaleString('en-IN')} · Premiums Black-Scholes ne estimate (NSE IV varun), real premium thoda veglo asto.</p>
- <div class="tw"><table><tr><th>Strike</th><th>CE LTP</th><th>CE OI</th><th>PE LTP</th><th>PE OI</th></tr>${o.chain.map(r=>`<tr style="${r.atm?'background:rgba(37,99,235,.08);font-weight:700':''}"><td>${r.k}${r.atm?' (ATM)':''}</td><td>${r.ce??'-'}</td><td>${(r.coi||0).toLocaleString('en-IN')}</td><td>${r.pe??'-'}</td><td>${(r.poi||0).toLocaleString('en-IN')}</td></tr>`).join('')}</table></div>`:`<p class="y">${d.opt_error||'Option data nahi'}</p>`}`:`<p class="mu">News chi disha price confirm karat nahi, mhanun trade plan nahi (AVOID).</p>`}
+ ${o.chain.length?`<div class="tw"><table><tr><th>Strike</th><th>CE LTP</th><th>CE OI</th><th>PE LTP</th><th>PE OI</th></tr>${o.chain.map(r=>`<tr style="${r.atm?'background:rgba(37,99,235,.08);font-weight:700':''}"><td>${r.k}${r.atm?' (ATM)':''}</td><td>${r.ce??'-'}</td><td>${(r.coi||0).toLocaleString('en-IN')}</td><td>${r.pe??'-'}</td><td>${(r.poi||0).toLocaleString('en-IN')}</td></tr>`).join('')}</table></div>`:''}`:`<p class="y">${d.opt_error||'Option data nahi'}</p>`}`:`<p class="mu">News chi disha price confirm karat nahi, mhanun trade plan nahi (AVOID).</p>`}
  <ul>${d.heads.map(n=>`<li>${fpc(n.sentiment)} <a href="${n.link}" target="_blank" rel="noopener">${n.title}</a> <span class="mu">${n.src} · ${n.ago}</span></li>`).join('')}</ul>
  <p class="mu">Fakt option BUY (CE/PE). Option writing nahi. Educational, SEBI-registered advice nahi. Option premium kami hou shakto, SL nehmi lava.</p></div>`;
  }catch(e){$('#fopl').innerHTML='<div class="box y">Error: '+e+'</div>'}}
