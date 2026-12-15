@@ -516,7 +516,7 @@ def ybars_days(ys):
 
 
 def sim_day(bars, sides, cost):
-    """ORB rules: first closed 5-min bar beyond the 09:15-09:30 range (09:30-14:30), stop = range midpoint, book 50% at 1.5R and move SL to entry, rest to 3R, flat by 15:15."""
+    """ORB rules: first closed 5-min bar beyond the 09:15-09:30 range (09:30-14:30). SL = range midpoint. Book 50% at 1.5R and move SL to entry, rest at 3R, flat by 15:15. SL is assumed hit first if SL and target are in the same bar."""
     rb = [b for b in bars if 555 <= b["m"] < 570]
     if len(rb) < 3: return None
     orh, orl = max(b["h"] for b in rb), min(b["l"] for b in rb); mid = (orh + orl) / 2
@@ -526,47 +526,54 @@ def sim_day(bars, sides, cost):
         if not sd: continue
         if sd not in sides: return None
         d, entry = (1 if sd == "BUY" else -1), b["c"]
-        sl = mid if abs(mid - entry) >= entry * 0.002 else entry - d * entry * 0.002
-        risk = abs(entry - sl); t1, t3 = entry + d * 1.5 * risk, entry + d * 3 * risk
-        half, R, why = False, None, ""
+        sl0 = mid if abs(mid - entry) >= entry * 0.002 else entry - d * entry * 0.002
+        risk = abs(entry - sl0); t1, t3 = entry + d * 1.5 * risk, entry + d * 3 * risk
+        sl, half, pts, why, xt, xp, t1t = sl0, False, None, "", None, None, None
         for x in bars[i + 1:]:
             if x["m"] > 910: break
+            e5 = x["m"] + 5; tm = f"{e5 // 60:02d}:{e5 % 60:02d}"
             hs, h1, h3 = (x["l"] <= sl, x["h"] >= t1, x["h"] >= t3) if d == 1 else (x["h"] >= sl, x["l"] <= t1, x["l"] <= t3)
             if not half:
-                if hs: R, why = -1, "Stop hit"; break
+                if hs: pts, why, xt, xp = -risk, "Stop loss hit", tm, sl; break
                 if h1:
-                    half, sl = True, entry
-                    if h3: R, why = 2.25, "T3 hit"; break
+                    half, sl, t1t = True, entry, tm
+                    if h3: pts, why, xt, xp = 2.25 * risk, "T1 + T3 hit", tm, t3; break
             else:
-                if hs: R, why = 0.75, "T1 then SL at entry"; break
-                if h3: R, why = 2.25, "T3 hit"; break
-        if R is None:
-            late = [x for x in bars[i + 1:] if x["m"] <= 910]
-            rc = ((late[-1]["c"] if late else entry) - entry) * d / risk
-            R, why = (0.75 + 0.5 * rc if half else rc), "Time exit 15:15"
-        e = b["m"] + 5
-        return dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", entry=round(entry, 2), sl=round(mid, 2), why=why, R=round(R - entry * cost / 100 / risk, 2))
+                if hs: pts, why, xt, xp = 0.75 * risk, "T1 booked, rest stopped at entry", tm, entry; break
+                if h3: pts, why, xt, xp = 2.25 * risk, "T1 booked, T3 hit", tm, t3; break
+        if pts is None:
+            late = [x for x in bars[i + 1:] if x["m"] <= 910]; xp = late[-1]["c"] if late else entry
+            pts = 0.75 * risk + 0.5 * (xp - entry) * d if half else (xp - entry) * d
+            why, xt = ("T1 booked, rest exited 15:15" if half else "Time exit 15:15"), "15:15"
+        net = pts - entry * cost / 100; e = b["m"] + 5
+        return dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", why_in=("closed above OR High " + str(round(orh, 2))) if sd == "BUY" else ("closed below OR Low " + str(round(orl, 2))),
+                    entry=round(entry, 2), sl=round(sl0, 2), t1=round(t1, 2), t3=round(t3, 2), risk=round(risk, 2), t1_time=t1t, exit_time=xt, exit_price=round(xp, 2),
+                    why=why, pts=round(pts, 2), net_pts=round(net, 2), R=round(net / risk, 2))
     return None
 
 
 def bt_stats(trs, per):
     if not trs: return dict(n=0)
-    rs, cum, pk, dd = [t["R"] for t in trs], 0, 0, 0
-    for r in rs:
-        cum += r; pk = max(pk, cum); dd = max(dd, pk - cum)
+    rs, ps = [t["R"] for t in trs], [t["pnl"] for t in trs]
+    cum = pk = dd = cr = pr = ddr = 0
+    for r, p in zip(rs, ps):
+        cum += r; pk = max(pk, cum); dd = max(dd, pk - cum); cr += p; pr = max(pr, cr); ddr = max(ddr, pr - cr)
     gl = abs(sum(r for r in rs if r < 0))
     return dict(n=len(rs), win=round(100 * sum(r > 0 for r in rs) / len(rs), 1), avg=round(sum(rs) / len(rs), 2), total=round(sum(rs), 2),
-                pf=round(sum(r for r in rs if r > 0) / gl, 2) if gl else None, dd=round(dd, 2), pnl=round(sum(rs) * per), ddr=round(dd * per))
+                pf=round(sum(r for r in rs if r > 0) / gl, 2) if gl else None, dd=round(dd, 2), pnl=int(sum(ps)), ddr=int(ddr))
 
 
 def bt_one(a):
-    name, ys, sides, cost = a
+    name, ys, sides, cost, per, cash = a
     try: days = ybars_days(ys)
     except Exception as e: return dict(name=name, error=str(e)), []
     trs = []
     for dk in sorted(days):
         t = sim_day(days[dk], sides, cost)
-        if t: trs.append(dict(t, symbol=name, ts=dk, date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y")))
+        if t:
+            q = int(per / t["risk"]) if t["risk"] else 0
+            if cash: q = min(q, int(cash / t["entry"]))
+            trs.append(dict(t, symbol=name, ts=dk, date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y"), qty=q, pnl=round(t["net_pts"] * q)))
     return dict(name=name, days=len(days)), trs
 
 
@@ -577,10 +584,10 @@ def api_bt():
     sd = request.args.get("side", "both"); sides = ("BUY", "SHORT") if sd == "both" else (sd.upper(),)
     cost = float(request.args.get("cost", 0.05)); cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1)); per = cap * rk / 100
     if not syms: return jsonify(error="Symbol dya (jase NIFTY, SENSEX, TATASTEEL)")
-    with ThreadPoolExecutor(5) as ex: res = list(ex.map(bt_one, [(s, al.get(s, s + ".NS"), sides, cost) for s in syms]))
+    with ThreadPoolExecutor(5) as ex: res = list(ex.map(bt_one, [(s, al.get(s, s + ".NS"), sides, cost, per, None if s in al else cap) for s in syms]))
     allt = sorted([t for _, ts in res for t in ts], key=lambda t: (t["ts"], t["time"]))
     per_sym = [dict(m, **bt_stats(ts, per)) for m, ts in res]
-    return jsonify(total=bt_stats(allt, per), per=per, symbols=per_sym, trades=allt[-150:], curve=[round(sum(t["R"] for t in allt[:i + 1]) * per) for i in range(len(allt))], first=allt[0]["date"] if allt else None, last=allt[-1]["date"] if allt else None)
+    return jsonify(total=bt_stats(allt, per), per=per, symbols=per_sym, trades=allt[-400:], curve=[sum(t["pnl"] for t in allt[:i + 1]) for i in range(len(allt))], first=allt[0]["date"] if allt else None, last=allt[-1]["date"] if allt else None)
 
 
 @app.route("/api/breadth")
@@ -783,7 +790,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 </div><div class="tab t-bt"><h2 id="s-bt">Backtest: ORB method on past data <span id="btst" class="mu" style="font-size:12px"></span></h2>
 <div class="box">Symbols <input id="btsym" value="NIFTY,SENSEX,BANKNIFTY" style="width:280px"> Side <select id="btside"><option value="both">Both</option><option value="buy">Buy only</option><option value="short">Short only</option></select>
  Cost % <input id="btcost" type="number" step="0.01" value="0.05" style="width:70px"> <button onclick="runBT()">Run backtest</button>
- <p class="mu">Uses your Capital and Risk % above. Rules: 15-min range, first closed 5-min bar beyond it (09:30-14:30), SL = range midpoint, 50% booked at 1.5R then SL to entry, rest at 3R, exit by 15:15. Stop is assumed hit first if stop and target fall in the same bar. Free data covers only the last ~60 days, so the sample is small. Past results do not predict the future.</p><div id="bt"></div></div>
+ <p class="mu">Uses your Capital and Risk % above. Rules: 15-min range, first closed 5-min bar beyond it (09:30-14:30), SL = range midpoint, 50% booked at 1.5R then SL to entry, rest at 3R, exit by 15:15. Stop is assumed hit first if stop and target fall in the same bar. Free data covers only the last ~60 days, so the sample is small. Qty = (Capital × Risk %) ÷ risk points (stocks also capped by cash; index = hypothetical units). Points and ₹ are after the cost %. Past results do not predict the future.</p><div id="bt"></div></div>
 </div><div class="tab t-scan"><div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
 <div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
 <h2>Daily Action Checklist</h2><div class="box"><p>☐ <b>09:15 - 09:20</b> Open dashboard, check Market Bias.</p><p>☐ <b>09:20 - 09:25</b> If Bearish, pick the most red sector. If Bullish, the most green.</p><p>☐ <b>09:25 - 09:30</b> Filter top 2-3 stocks with strong volume.</p><p>☐ <b>09:30 - 10:30</b> Wait for ORB breakout or VWAP pull-back rejection. Execute with strict Stop Loss.</p><p>☐ <b>Rule of Survival:</b> If setup does not match on your terminal, <b>TAKE NO TRADE</b>. Capital preservation is priority #1.</p></div>
@@ -840,13 +847,14 @@ loadIdx();setInterval(loadIdx,60000);
 async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
  try{const d=await(await fetch(`/api/backtest?symbols=${encodeURIComponent($('#btsym').value)}&side=${$('#btside').value}&cost=${$('#btcost').value}&capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
   if(d.error){$('#btst').textContent=d.error;return}
-  const T=d.total;if(!T.n){$('#btst').textContent='No trades found in the data (Yahoo gives ~60 days).';$('#bt').innerHTML='';return}
+  const T=d.total,oc={};d.trades.forEach(t=>oc[t.why]=(oc[t.why]||0)+1);if(!T.n){$('#btst').textContent='No trades found in the data (Yahoo gives ~60 days).';$('#bt').innerHTML='';return}
   $('#btst').textContent=`${d.first} to ${d.last}`;const c=d.curve,mn=Math.min(0,...c),mx=Math.max(0,...c),W=600,Hh=130,y=v=>Hh-8-(v-mn)/((mx-mn)||1)*(Hh-16);
   const pts=c.map((v,i)=>`${(i/Math.max(1,c.length-1))*W},${y(v)}`).join(' ');
   $('#bt').innerHTML=`<div class="lv"><div>Trades<b>${T.n}</b></div><div>Win rate<b>${T.win}%</b></div><div>Avg R / trade<b class="${cl(T.avg)}">${T.avg}</b></div><div>Total R<b class="${cl(T.total)}">${T.total}</b></div><div>P&amp;L (₹, at your risk %)<b class="${cl(T.pnl)}">${T.pnl.toLocaleString('en-IN')}</b></div><div>Profit factor<b>${T.pf??'-'}</b></div><div>Max drawdown<b class="r">${T.dd}R (₹${T.ddr.toLocaleString('en-IN')})</b></div></div>
   <svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:150px"><line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="#cbd5e1" stroke-dasharray="4"/><polyline fill="none" stroke="${c[c.length-1]>=0?'#16a34a':'#dc2626'}" stroke-width="2" points="${pts}"/></svg><div class="mu" style="text-align:center">Equity curve (₹), all trades in date order</div>
   <div class="tw"><table><tr><th>Symbol</th><th>Days</th><th>Trades</th><th>Win %</th><th>Avg R</th><th>Total R</th><th>P&amp;L ₹</th><th>Max DD R</th></tr>${d.symbols.map(s=>s.error?`<tr><td>${s.name}</td><td colspan="7" class="r">${s.error}</td></tr>`:`<tr><td><b>${s.name}</b></td><td>${s.days}</td><td>${s.n}</td><td>${s.win??'-'}</td><td class="${cl(s.avg||0)}">${s.avg??'-'}</td><td class="${cl(s.total||0)}">${s.total??'-'}</td><td class="${cl(s.pnl||0)}">${(s.pnl||0).toLocaleString('en-IN')}</td><td>${s.dd??'-'}</td></tr>`).join('')}</table></div>
-  <details><summary><b>All trades (latest ${d.trades.length})</b></summary><div class="tw"><table><tr><th>Date</th><th>Symbol</th><th>Side</th><th>Entry time</th><th>Entry</th><th>SL</th><th>Result</th><th>R</th></tr>${[...d.trades].reverse().map(t=>`<tr><td>${t.date}</td><td>${t.symbol}</td><td class="${t.side=='BUY'?'g':'r'}">${t.side}</td><td>${t.time}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.why}</td><td class="${cl(t.R)}"><b>${t.R}</b></td></tr>`).join('')}</table></div></details>`
+  <details open><summary><b>Trade log (${d.trades.length} trades, newest first)</b></summary><p class="mu">Outcomes: ${Object.entries(oc).map(([k,v])=>`${k}: <b>${v}</b>`).join(' · ')}</p>
+  <div class="tw"><table><tr><th>#</th><th>Date</th><th>Symbol</th><th>Call</th><th>Entry (why)</th><th>SL</th><th>T1 (1.5R)</th><th>T3 (3R)</th><th>Exit</th><th>Points</th><th>Qty</th><th>P&amp;L ₹</th><th>R</th></tr>${[...d.trades].reverse().map((t,i)=>`<tr style="background:${t.pnl>0?'rgba(22,163,74,.07)':t.pnl<0?'rgba(220,38,38,.07)':'transparent'}"><td>${d.trades.length-i}</td><td>${t.date}</td><td><b>${t.symbol}</b></td><td class="${t.side=='BUY'?'g':'r'}"><b>${t.side}</b></td><td>${t.entry}<br><span class="mu">${t.time} · ${t.why_in}</span></td><td class="r">${t.sl}<br><span class="mu">risk ${t.risk}</span></td><td>${t.t1}${t.t1_time?`<br><span class="g">hit ${t.t1_time}</span>`:''}</td><td>${t.t3}</td><td><b>${t.why}</b><br><span class="mu">${t.exit_price} at ${t.exit_time}</span></td><td class="${cl(t.net_pts)}">${t.net_pts>0?'+':''}${t.net_pts}</td><td>${t.qty}</td><td class="${cl(t.pnl)}"><b>${t.pnl>0?'+':''}${t.pnl.toLocaleString('en-IN')}</b></td><td class="${cl(t.R)}">${t.R}</td></tr>`).join('')}</table></div></details>`
  }catch(e){$('#btst').textContent='Error: '+e}}
 const istStr=()=>new Date().toLocaleString('en-IN',{timeZone:'Asia/Kolkata',weekday:'long',day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 function mktOpen(){const p=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',weekday:'short',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(new Date()),g=t=>p.find(x=>x.type==t).value,m=(+g('hour')%24)*60+ +g('minute');return !['Sat','Sun'].includes(g('weekday'))&&m>=555&&m<=930}
