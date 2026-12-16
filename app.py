@@ -585,44 +585,54 @@ def ybars_days(ys):
     return days
 
 
-def sim_day(bars, sides, cost):
-    """ORB rules: first closed 5-min bar beyond the 09:15-09:30 range (09:30-14:30). SL = range midpoint. Book 50% at 1.5R and move SL to entry, rest at 3R, flat by 15:15. SL is assumed hit first if SL and target are in the same bar."""
+def _trade(bars, i, sd, orh, orl, mid, cost):
+    """One ORB trade: entry = close of bar i, SL = range midpoint, 50% at 1.5R then SL to entry, rest at 3R, flat by 15:15. SL is assumed hit first if SL and target share a bar."""
+    b = bars[i]; d, entry = (1 if sd == "BUY" else -1), b["c"]
+    sl0 = mid if abs(mid - entry) >= entry * 0.002 else entry - d * entry * 0.002
+    risk = abs(entry - sl0); t1, t3 = entry + d * 1.5 * risk, entry + d * 3 * risk
+    sl, half, pts, why, xt, xp, t1t, xi = sl0, False, None, "", None, None, None, None
+    for j in range(i + 1, len(bars)):
+        x = bars[j]
+        if x["m"] > 910: break
+        e5 = x["m"] + 5; tm = f"{e5 // 60:02d}:{e5 % 60:02d}"
+        hs, h1, h3 = (x["l"] <= sl, x["h"] >= t1, x["h"] >= t3) if d == 1 else (x["h"] >= sl, x["l"] <= t1, x["l"] <= t3)
+        if not half:
+            if hs: pts, why, xt, xp, xi = -risk, "Stop loss hit", tm, sl, j; break
+            if h1:
+                half, sl, t1t = True, entry, tm
+                if h3: pts, why, xt, xp, xi = 2.25 * risk, "T1 + T3 hit", tm, t3, j; break
+        else:
+            if hs: pts, why, xt, xp, xi = 0.75 * risk, "T1 booked, rest stopped at entry", tm, entry, j; break
+            if h3: pts, why, xt, xp, xi = 2.25 * risk, "T1 booked, T3 hit", tm, t3, j; break
+    if pts is None:
+        late = [j for j in range(i + 1, len(bars)) if bars[j]["m"] <= 910]; xi = late[-1] if late else i; xp = bars[xi]["c"] if late else entry
+        pts = 0.75 * risk + 0.5 * (xp - entry) * d if half else (xp - entry) * d
+        why, xt = ("T1 booked, rest exited 15:15" if half else "Time exit 15:15"), "15:15"
+    mm = lambda z: int(z[:2]) * 60 + int(z[3:])
+    legs = ([(1.0, xp, mm(xt))] if why == "Stop loss hit" else [(.5, t1, mm(xt)), (.5, t3, mm(xt))] if why == "T1 + T3 hit" else [(.5, t1, mm(t1t)), (.5, entry, mm(xt))] if why == "T1 booked, rest stopped at entry"
+            else [(.5, t1, mm(t1t)), (.5, t3, mm(xt))] if why == "T1 booked, T3 hit" else [(.5, t1, mm(t1t)), (.5, xp, 915)] if why.startswith("T1 booked") else [(1.0, xp, 915)])
+    net = pts - entry * cost / 100; e = b["m"] + 5
+    return dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", why_in=("closed above OR High " + str(round(orh, 2))) if sd == "BUY" else ("closed below OR Low " + str(round(orl, 2))),
+                entry=round(entry, 2), sl=round(sl0, 2), t1=round(t1, 2), t3=round(t3, 2), risk=round(risk, 2), t1_time=t1t, exit_time=xt, exit_price=round(xp, 2), why=why, entry_m=e,
+                exit_m=max(m for _, _, m in legs), legs=legs, pts=round(pts, 2), net_pts=round(net, 2), R=round(net / risk, 2)), xi
+
+
+def sim_day_multi(bars, sides, cost, maxre):
+    """Repeats the same ORB rule through the day: after a trade exits, a NEW trade needs a fresh breakout (price must close back inside the range first)."""
     rb = [b for b in bars if 555 <= b["m"] < 570]
-    if len(rb) < 3: return None
+    if len(rb) < 3: return []
     orh, orl = max(b["h"] for b in rb), min(b["l"] for b in rb); mid = (orh + orl) / 2
-    for i, b in enumerate(bars):
-        if b["m"] < 570 or b["m"] > 870: continue
+    out, armed, free, i = [], True, 570, 0
+    while i < len(bars) and len(out) < maxre:
+        b = bars[i]
+        if b["m"] < free or b["m"] > 870: i += 1; continue
+        if not armed:
+            if orl <= b["c"] <= orh: armed = True
+            i += 1; continue
         sd = "BUY" if b["c"] > orh else "SHORT" if b["c"] < orl else None
-        if not sd: continue
-        if sd not in sides: return None
-        d, entry = (1 if sd == "BUY" else -1), b["c"]
-        sl0 = mid if abs(mid - entry) >= entry * 0.002 else entry - d * entry * 0.002
-        risk = abs(entry - sl0); t1, t3 = entry + d * 1.5 * risk, entry + d * 3 * risk
-        sl, half, pts, why, xt, xp, t1t = sl0, False, None, "", None, None, None
-        for x in bars[i + 1:]:
-            if x["m"] > 910: break
-            e5 = x["m"] + 5; tm = f"{e5 // 60:02d}:{e5 % 60:02d}"
-            hs, h1, h3 = (x["l"] <= sl, x["h"] >= t1, x["h"] >= t3) if d == 1 else (x["h"] >= sl, x["l"] <= t1, x["l"] <= t3)
-            if not half:
-                if hs: pts, why, xt, xp = -risk, "Stop loss hit", tm, sl; break
-                if h1:
-                    half, sl, t1t = True, entry, tm
-                    if h3: pts, why, xt, xp = 2.25 * risk, "T1 + T3 hit", tm, t3; break
-            else:
-                if hs: pts, why, xt, xp = 0.75 * risk, "T1 booked, rest stopped at entry", tm, entry; break
-                if h3: pts, why, xt, xp = 2.25 * risk, "T1 booked, T3 hit", tm, t3; break
-        if pts is None:
-            late = [x for x in bars[i + 1:] if x["m"] <= 910]; xp = late[-1]["c"] if late else entry
-            pts = 0.75 * risk + 0.5 * (xp - entry) * d if half else (xp - entry) * d
-            why, xt = ("T1 booked, rest exited 15:15" if half else "Time exit 15:15"), "15:15"
-        mm = lambda z: int(z[:2]) * 60 + int(z[3:])
-        legs = ([(1.0, xp, mm(xt))] if why == "Stop loss hit" else [(.5, t1, mm(xt)), (.5, t3, mm(xt))] if why == "T1 + T3 hit" else [(.5, t1, mm(t1t)), (.5, entry, mm(xt))] if why == "T1 booked, rest stopped at entry"
-                else [(.5, t1, mm(t1t)), (.5, t3, mm(xt))] if why == "T1 booked, T3 hit" else [(.5, t1, mm(t1t)), (.5, xp, 915)] if why.startswith("T1 booked") else [(1.0, xp, 915)])
-        net = pts - entry * cost / 100; e = b["m"] + 5
-        return dict(side=sd, time=f"{e // 60:02d}:{e % 60:02d}", why_in=("closed above OR High " + str(round(orh, 2))) if sd == "BUY" else ("closed below OR Low " + str(round(orl, 2))),
-                    entry=round(entry, 2), sl=round(sl0, 2), t1=round(t1, 2), t3=round(t3, 2), risk=round(risk, 2), t1_time=t1t, exit_time=xt, exit_price=round(xp, 2),
-                    why=why, entry_m=e, legs=legs, pts=round(pts, 2), net_pts=round(net, 2), R=round(net / risk, 2))
-    return None
+        if not sd or sd not in sides: i += 1; continue
+        t, xi = _trade(bars, i, sd, orh, orl, mid, cost); out.append(t); free = bars[xi]["m"] + 5; armed = False; i = xi + 1
+    return out
 
 
 def bt_stats(trs, per):
@@ -651,7 +661,7 @@ def exp_for(d, kind):
 
 def opt_trade(t, dk, name, iv, lot_o, ocost):
     """Estimate the option leg of a backtest trade: BUY signal -> buy ATM CALL, SHORT signal -> buy ATM PUT. Premiums come from Black-Scholes (assumed IV), repriced at each exit time."""
-    kind, step, dlot = IDXK.get(name, ("monTue", None, 1)); entry = t["entry"]; call = t["side"] == "BUY"; lot = lot_o or dlot
+    kind, step, dlot = IDXK.get(name, ("monTue", None, LOTS_STK.get(name))); entry = t["entry"]; call = t["side"] == "BUY"; lot = lot_o or dlot
     step = step or (2.5 if entry < 100 else 5 if entry < 250 else 10 if entry < 1000 else 20 if entry < 2000 else 50 if entry < 5000 else 100)
     K = round(entry / step) * step; d = datetime.utcfromtimestamp(dk * 86400).date(); ex = datetime.combine(exp_for(d, kind), datetime.min.time()).replace(hour=15, minute=30); day0 = datetime.combine(d, datetime.min.time())
     val = lambda S, m: max(0.05, bs(S, K, max((ex - (day0 + timedelta(minutes=m))).total_seconds(), 1800) / (365 * 86400), iv, call)[0])
@@ -660,16 +670,9 @@ def opt_trade(t, dk, name, iv, lot_o, ocost):
                 sl_prem=round(val(t["sl"], em), 2), t1_prem=round(val(t["t1"], em), 2), t3_prem=round(val(t["t3"], em), 2), exit_prem=round(xp, 2), pnl_unit=round(pu, 2), pnl_lot=round(pnl), pct=round(pu / ep * 100, 1), invested=round(ep * lot))
 
 
-def opt_stats(ts):
-    if not ts: return dict(n=0)
-    ps = [t["opt"]["pnl_lot"] for t in ts]; cum = pk = dd = 0
-    for p in ps: cum += p; pk = max(pk, cum); dd = max(dd, pk - cum)
-    w, l = [p for p in ps if p > 0], [p for p in ps if p <= 0]
-    return dict(n=len(ps), win=round(100 * len(w) / len(ps), 1), total=round(sum(ps)), avg=round(sum(ps) / len(ps)), best=round(max(ps)), worst=round(min(ps)), dd=round(dd), pf=round(sum(w) / abs(sum(l)), 2) if l and sum(l) else None)
-
-
 def bt_one(a):
-    name, ys, sides, cost, per, cash, ivo, lot_o, ocost = a
+    name, ys, sides, cost, per, cash, ivo, lot_o, ocost, maxre = a
+    if name not in IDXK and name not in LOTS_STK and not lot_o: return dict(name=name, error="Lot size nahi: Lot box madhe tak"), []
     try: days = ybars_days(ys)
     except Exception as e: return dict(name=name, error=str(e)), []
     rets = []
@@ -679,12 +682,44 @@ def bt_one(a):
     iv = ivo / 100 if ivo else min(max(rv * 1.1, 0.12 if name in IDXK else 0.18), 0.8)
     trs = []
     for dk in sorted(days):
-        t = sim_day(days[dk], sides, cost)
-        if t:
+        for t in sim_day_multi(days[dk], sides, cost, maxre):
             q = int(per / t["risk"]) if t["risk"] else 0
             if cash: q = min(q, int(cash / t["entry"]))
             trs.append(dict(t, symbol=name, ts=dk, date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y"), qty=q, pnl=round(t["net_pts"] * q), opt=opt_trade(t, dk, name, iv, lot_o, ocost)))
-    return dict(name=name, days=len(days), iv=round(iv * 100, 1), lot=lot_o or IDXK.get(name, (0, 0, 1))[2], expiry_rule=IDXK.get(name, ('monthly last Tue',))[0].replace('wkTue', 'weekly Tue').replace('wkThu', 'weekly Thu').replace('monTue', 'monthly last Tue')), trs
+    return dict(name=name, days=len(days), iv=round(iv * 100, 1), lot=lot_o or IDXK.get(name, (0, 0, LOTS_STK.get(name)))[2], expiry_rule=IDXK.get(name, ('monthly last Tue',))[0].replace('wkTue', 'weekly Tue').replace('wkThu', 'weekly Thu').replace('monTue', 'monthly last Tue')), trs
+
+
+LOTS_STK = {"RELIANCE": 500, "HDFCBANK": 550, "ICICIBANK": 700, "SBIN": 750, "TATASTEEL": 5500, "INFY": 400, "TCS": 175, "AXISBANK": 625, "ITC": 1600, "LT": 175}
+
+
+def opt_stats(ts):
+    if not ts: return dict(n=0)
+    ps = [t["pnl_opt"] for t in ts]; cum = pk = dd = 0
+    for p in ps: cum += p; pk = max(pk, cum); dd = max(dd, pk - cum)
+    w, l = [p for p in ps if p > 0], [p for p in ps if p <= 0]
+    return dict(n=len(ps), win=round(100 * len(w) / len(ps), 1), total=round(sum(ps)), avg=round(sum(ps) / len(ps)), best=round(max(ps)), worst=round(min(ps)), dd=round(dd), pf=round(sum(w) / abs(sum(l)), 2) if l and sum(l) else None)
+
+
+def portfolio(trades, cap, rk, maxday, ocost):
+    """Walk every day in time order with a real cash balance: a trade is taken only if its premium x lot fits in free cash and the day's trade cap is not reached."""
+    by, eq, taken, skipped, days = {}, cap, [], {}, []
+    for t in trades: by.setdefault(t["ts"], []).append(t)
+    for dk in sorted(by):
+        start, realized, op, n = eq, 0, [], 0
+        for t in sorted(by[dk], key=lambda t: (t["entry_m"], t["symbol"])):
+            keep = []
+            for p in op:
+                if p["exit_m"] <= t["entry_m"]: realized += p["pnl_opt"]
+                else: keep.append(p)
+            op = keep; o = t["opt"]; c1 = o["entry_prem"] * o["lot"]; cash = start + realized - sum(p["invested"] for p in op)
+            if n >= maxday: skipped["max trades/day"] = skipped.get("max trades/day", 0) + 1; continue
+            if c1 > cash: skipped["not enough capital"] = skipped.get("not enough capital", 0) + 1; continue
+            rl = max(o["entry_prem"] - o["sl_prem"], 0.05) * o["lot"]; lots = max(1, min(int(start * rk / 100 / rl), int(cash // c1)))
+            tt = dict(t, lots=lots, pnl_opt=round(o["pnl_unit"] * o["lot"] * lots - ocost * lots), invested=round(c1 * lots), slrisk=round(rl * lots / start * 100, 1)); op.append(tt); taken.append(tt); n += 1
+        for p in op: realized += p["pnl_opt"]
+        eq = start + realized
+        days.append(dict(date=datetime.utcfromtimestamp(dk * 86400).strftime("%d %b %Y"), ts=dk, pnl=round(realized), n=n, wins=sum(1 for x in taken if x["ts"] == dk and x["pnl_opt"] > 0), end=round(eq)))
+    return taken, skipped, days, eq
 
 
 @app.route("/api/backtest")
@@ -692,12 +727,17 @@ def api_bt():
     al = {"NIFTY": "^NSEI", "NIFTY50": "^NSEI", "SENSEX": "^BSESN", "BANKNIFTY": "^NSEBANK"}
     syms = [x for x in re.split(r"[,\s]+", request.args.get("symbols", "NIFTY,SENSEX,BANKNIFTY").upper()) if re.fullmatch(r"[A-Z0-9&\-]{1,20}", x)][:10]
     sd = request.args.get("side", "both"); sides = ("BUY", "SHORT") if sd == "both" else (sd.upper(),)
-    cost = float(request.args.get("cost", 0.05)); cap = float(request.args.get("capital", 100000)); rk = float(request.args.get("risk", 1)); per = cap * rk / 100
+    try: cost, cap, rk = float(request.args.get("cost", 0.05)), float(request.args.get("capital", 10000)), float(request.args.get("risk", 1))
+    except ValueError: return jsonify(error="Chukicha input")
+    maxday, maxre, ocost = request.args.get("maxday", 8, type=int), request.args.get("reent", 4, type=int), request.args.get("ocost", 60, type=float); per = cap * rk / 100
     if not syms: return jsonify(error="Symbol dya (jase NIFTY, SENSEX, TATASTEEL)")
-    with ThreadPoolExecutor(5) as ex: res = list(ex.map(bt_one, [(s, al.get(s, s + ".NS"), sides, cost, per, None if s in al else cap, request.args.get("iv", type=float), request.args.get("lot", type=int), request.args.get("ocost", 60, type=float)) for s in syms]))
-    allt = sorted([t for _, ts in res for t in ts], key=lambda t: (t["ts"], t["time"]))
-    per_sym = [dict(m, **bt_stats(ts, per)) for m, ts in res]; ot = [t for t in allt if 'opt' in t]
-    return jsonify(total=bt_stats(allt, per), per=per, symbols=per_sym, trades=allt[-400:], curve=[sum(t["pnl"] for t in allt[:i + 1]) for i in range(len(allt))], opt_total=opt_stats(ot), opt_curve=[sum(t["opt"]["pnl_lot"] for t in ot[:i + 1]) for i in range(len(ot))], first=allt[0]["date"] if allt else None, last=allt[-1]["date"] if allt else None)
+    with ThreadPoolExecutor(5) as ex: res = list(ex.map(bt_one, [(s, al.get(s, s + ".NS"), sides, cost, per, None if s in al else cap, request.args.get("iv", type=float), request.args.get("lot", type=int), ocost, maxre) for s in syms]))
+    taken, skipped, days, final = portfolio([t for _, ts in res for t in ts], cap, rk, maxday, ocost)
+    pk, dd = cap, 0
+    for x in days: pk = max(pk, x["end"]); dd = max(dd, pk - x["end"])
+    per_sym = [dict(m, **bt_stats([t for t in taken if t["symbol"] == m["name"]], per)) for m, _ in res]
+    return jsonify(total=bt_stats(taken, per), per=per, symbols=per_sym, trades=taken[-600:], curve=[sum(t["pnl"] for t in taken[:i + 1]) for i in range(len(taken))], opt_total=dict(opt_stats(taken), final=round(final), dd_eq=round(dd), green=sum(x["pnl"] > 0 for x in days), red=sum(x["pnl"] < 0 for x in days), days=len(days)),
+                   opt_curve=[sum(t["pnl_opt"] for t in taken[:i + 1]) for i in range(len(taken))], days=days, skipped=skipped, skipped_n=sum(skipped.values()), cap=cap, maxday=maxday, first=days[0]["date"] if days else None, last=days[-1]["date"] if days else None)
 
 
 @app.route("/api/breadth")
@@ -983,7 +1023,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 .chip{display:inline-block;border:1px solid var(--bd);border-radius:99px;padding:2px 9px;margin:2px 3px 2px 0;font-size:12px}.sm{font-size:11px!important;padding:1px 7px!important}
 @keyframes fadeUp{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}@keyframes flash{0%{background:#dbeafe}100%{background:transparent}}@keyframes mq{from{transform:translateX(0)}to{transform:translateX(-50%)}}
 @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(22,163,74,.6)}70%{box-shadow:0 0 0 7px rgba(22,163,74,0)}100%{box-shadow:0 0 0 0 rgba(22,163,74,0)}}@keyframes shimmer{from{background-position:200% 0}to{background-position:-200% 0}}@keyframes bar{from{width:0}to{width:100%}}
-.tab.on{animation:fadeUp .35s ease}.box{transition:transform .2s,box-shadow .2s}.box:hover{transform:translateY(-2px);box-shadow:0 6px 16px rgba(15,23,42,.1)}button{transition:filter .15s,transform .1s}button:hover{filter:brightness(1.1)}button:active{transform:scale(.97)}
+.cal{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}.cd{border-radius:8px;min-height:62px;padding:4px 6px;font-size:12px;display:flex;flex-direction:column;justify-content:space-between}.cd b{font-size:13px}.cd small{color:#334155;font-size:10px}.tab.on{animation:fadeUp .35s ease}.box{transition:transform .2s,box-shadow .2s}.box:hover{transform:translateY(-2px);box-shadow:0 6px 16px rgba(15,23,42,.1)}button{transition:filter .15s,transform .1s}button:hover{filter:brightness(1.1)}button:active{transform:scale(.97)}
 .live{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-weight:700;color:var(--g);vertical-align:middle}.live i{width:8px;height:8px;border-radius:50%;background:var(--g);animation:pulse 1.6s infinite}
 .sk{height:44px;border-radius:8px;margin:6px 0;background:linear-gradient(90deg,#f1f5f9 25%,#e2e8f0 37%,#f1f5f9 63%);background-size:400% 100%;animation:shimmer 1.4s infinite}
 #tick{overflow:hidden;border-bottom:1px solid var(--bd);background:#f8fafc;white-space:nowrap}#tk{display:inline-block;animation:mq 60s linear infinite;padding:6px 0}#tick:hover #tk{animation-play-state:paused}.ti{margin-right:34px;font-size:12px}.ti i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px}
@@ -991,7 +1031,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 @media(max-width:640px){.two,.ck,.gd{grid-template-columns:1fr}}</style></head><body><main>
 <nav><b class="brand">Intraday Pulse</b><a href="#" data-t="pulse" onclick="showTab('pulse');return false">Pulse &amp; Index</a><a href="#" data-t="sg" onclick="showTab('sg');return false">Trade Singhal</a><a href="#" data-t="fo" onclick="showTab('fo');return false">F&amp;O News</a><a href="#" data-t="scan" onclick="showTab('scan');return false">Stock Scanner</a><a href="#" data-t="news" onclick="showTab('news');return false">News</a><a href="#" data-t="comm" onclick="showTab('comm');return false">Commodities</a><a href="#" data-t="bt" onclick="showTab('bt');return false">Backtest</a><span id="clk"></span></nav><div id="tick"><div id="tk"><span class="ti mu">Live headlines load hot ahet…</span></div></div><h1 style="margin-top:16px">Intraday Stock Selection Dashboard</h1><div class="sub">Official NSE Sectoral Heatmap &amp; Relative Weakness Method · live data</div>
-<div class="box">Capital ₹ <input id="cap" type="number" value="100000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
+<div class="box">Capital ₹ <input id="cap" type="number" value="10000"> &nbsp;Risk % <input id="rk" type="number" step="0.1" value="1"> &nbsp;<button onclick="load()">Refresh</button> &nbsp;<span id="st" class="mu"></span></div>
 <div class="tab t-pulse on"><h2 id="s-pulse">Market Pulse <span id="pust" class="mu" style="font-size:12px"></span></h2><div id="pu" class="pg"><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div><div class="box sk" style="height:130px"></div></div>
 <h2 id="s-index">Index Entry Planner: Nifty 50 · Sensex · Bank Nifty <span id="ixst" class="mu" style="font-size:12px"></span></h2>
 <p class="mu">Opening range 09:15-09:30. Entry = first <b>closed</b> 5-min bar beyond the range (a wick is not a trigger). Stop = range midpoint. <span id="ixc"></span></p>
@@ -1026,7 +1066,7 @@ nav a{color:var(--nv);text-decoration:none;font-weight:500}nav a:hover{color:var
 <p class="mu">Direction = short-term lean from 5-min trend, VWAP, previous close and news. It is not a guaranteed prediction. MCX (INR) price follows these but also depends on USD/INR and duty.</p>
 </div><div class="tab t-bt"><h2 id="s-bt">Backtest: ORB method on past data <span id="btst" class="mu" style="font-size:12px"></span></h2>
 <div class="box">Symbols <input id="btsym" value="NIFTY,SENSEX,BANKNIFTY" style="width:280px"> Side <select id="btside"><option value="both">Both</option><option value="buy">Buy only</option><option value="short">Short only</option></select>
- Cost % <input id="btcost" type="number" step="0.01" value="0.05" style="width:70px"> IV % <input id="btiv" placeholder="auto" style="width:60px"> Lot <input id="btlot" placeholder="auto" style="width:60px"> Option cost ₹/lot <input id="btoc" value="60" style="width:60px"> <button onclick="runBT()">Run backtest</button>
+ Cost % <input id="btcost" type="number" step="0.01" value="0.05" style="width:70px"> IV % <input id="btiv" placeholder="auto" style="width:60px"> Lot <input id="btlot" placeholder="auto" style="width:60px"> Option cost ₹/lot <input id="btoc" value="60" style="width:60px"> Max trades/day <input id="btmd" value="8" style="width:50px"> Re-entries/symbol <input id="btre" value="4" style="width:50px"> <button onclick="runBT()">Run backtest</button>
  <p class="mu">Uses your Capital and Risk % above. Rules: 15-min range, first closed 5-min bar beyond it (09:30-14:30), SL = range midpoint, 50% booked at 1.5R then SL to entry, rest at 3R, exit by 15:15. Stop is assumed hit first if stop and target fall in the same bar. Free data covers only the last ~60 days, so the sample is small. Qty = (Capital × Risk %) ÷ risk points (stocks also capped by cash; index = hypothetical units). Points and ₹ are after the cost %. Past results do not predict the future.</p><div id="bt"></div></div>
 </div><div class="tab t-scan"><div id="hist"></div><h2>Stage 4: Trade Execution, Sizing &amp; Risk Guardrails</h2>
 <div class="gd"><div>RISK PER TRADE<b>Max 1% - 1.5%</b>Calculate position size before the order.</div><div>MAX DAILY TRADES<b>2 High Quality</b>Stop terminal after 2 trades.</div><div>RISK TO REWARD<b>Min 1:2 Target</b>Book 50% at 1:1.5 and trail SL to entry.</div></div>
@@ -1081,17 +1121,31 @@ async function loadIdx(){try{const d=await(await fetch('/api/indices')).json();
  $('#ixst').textContent='· last checked '+d.checked;ixn=Date.now()+60000}catch(e){$('#ixst').textContent='· error'}}
 setInterval(()=>{const s=Math.max(0,Math.round((ixn-Date.now())/1000));$('#ixc').textContent='Next check in '+s+'s'},1000);
 loadIdx();setInterval(loadIdx,60000);
-function optSec(d){const T=d.opt_total;if(!T||!T.n)return '';
- const c=d.opt_curve,mn=Math.min(0,...c),mx=Math.max(0,...c),W=600,Hh=130,y=v=>Hh-8-(v-mn)/((mx-mn)||1)*(Hh-16),pts=c.map((v,i)=>`${(i/Math.max(1,c.length-1))*W},${y(v)}`).join(' '),f=n=>(n>0?'+':'')+n.toLocaleString('en-IN'),pc=(a,b)=>((a-b)/b*100).toFixed(0);
- const as=d.symbols.filter(s=>s.iv).map(s=>`${s.name}: IV ${s.iv}% · lot ${s.lot} · expiry ${s.expiry_rule}`).join(' | ');
- return `<h3 style="margin:14px 0 6px;font-size:16px">Option trades (CALL / PUT) · 1 lot · estimated premiums</h3><div class="lv"><div>Trades<b>${T.n}</b></div><div>Win rate<b>${T.win}%</b></div><div>Total P&amp;L (1 lot)<b class="${cl(T.total)}">₹${f(T.total)}</b></div><div>Avg / trade<b class="${cl(T.avg)}">₹${f(T.avg)}</b></div><div>Best / Worst<b style="font-size:13px">₹${f(T.best)} / ₹${f(T.worst)}</b></div><div>Profit factor<b>${T.pf??'-'}</b></div><div>Max drawdown<b class="r">₹${T.dd.toLocaleString('en-IN')}</b></div></div>
- <svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:150px"><line x1="0" x2="${W}" y1="${y(0)}" y2="${y(0)}" stroke="#cbd5e1" stroke-dasharray="4"/><polyline fill="none" stroke="${c[c.length-1]>=0?'#16a34a':'#dc2626'}" stroke-width="2" points="${pts}"/></svg><div class="mu" style="text-align:center">Option equity curve (₹, 1 lot per trade, after ₹ cost)</div>
- <p class="mu">${as}. Premiums = Black-Scholes estimate (assumed IV), repriced at each exit time (theta included). Real premiums differ (IV change, spread, skew). Expiry/lot assumed: lot size broker madhe verify kara.</p>
- <div class="tw"><table><tr><th>#</th><th>Date</th><th>Trade (what you buy)</th><th>Entry premium</th><th>Stop Loss premium</th><th>Target premium</th><th>Exit</th><th>P&amp;L (1 lot)</th></tr>${[...d.trades].reverse().map((t,i)=>{const o=t.opt,bg=o.pnl_lot>0?'rgba(22,163,74,.07)':'rgba(220,38,38,.07)';return `<tr style="background:${bg}"><td>${d.trades.length-i}</td><td>${t.date}</td><td><b class="${t.side=='BUY'?'g':'r'}">${o.call}</b><br><span class="mu">${t.side=='BUY'?'CALL':'PUT'} · exp ${o.expiry} · lot ${o.lot}</span></td><td><b>₹${o.entry_prem}</b><br><span class="mu">${t.time} · spot ${t.entry}</span></td><td class="r"><b>₹${o.sl_prem}</b> (${pc(o.sl_prem,o.entry_prem)}%)<br><span class="mu">spot ${t.sl}</span></td><td class="g">T1 <b>₹${o.t1_prem}</b> (+${pc(o.t1_prem,o.entry_prem)}%)<br>T3 <b>₹${o.t3_prem}</b> (+${pc(o.t3_prem,o.entry_prem)}%)</td><td><b>${t.why}</b><br><span class="mu">avg exit premium ₹${o.exit_prem} · by ${t.exit_time}</span></td><td class="${cl(o.pnl_lot)}"><b>₹${f(o.pnl_lot)}</b><br><span class="mu">${o.pct>0?'+':''}${o.pct}% on premium</span></td></tr>`}).join('')}</table></div>`}
+let BTD=null;const MON=['January','February','March','April','May','June','July','August','September','October','November','December'];
+const rup=n=>(n>0?'+':'')+Math.round(n).toLocaleString('en-IN'),pcn=(a,b)=>((a-b)/b*100).toFixed(0);
+function optRows(L,total){return `<div class="tw"><table><tr><th>#</th><th>Date</th><th>Trade (what you buy)</th><th>Lots</th><th>Entry premium</th><th>Stop Loss premium</th><th>Target premium</th><th>Exit</th><th>P&amp;L ₹</th></tr>${[...L].reverse().map((t,i)=>{const o=t.opt;return `<tr style="background:${t.pnl_opt>0?'rgba(22,163,74,.07)':'rgba(220,38,38,.07)'}"><td>${total-i}</td><td>${t.date}</td><td><b class="${t.side=='BUY'?'g':'r'}">${o.call}</b><br><span class="mu">${t.side=='BUY'?'CALL':'PUT'} · exp ${o.expiry} · lot ${o.lot}</span></td><td>${t.lots}<br><span class="mu">₹${t.invested.toLocaleString('en-IN')} · SL risk ${t.slrisk}% of capital</span></td><td><b>₹${o.entry_prem}</b><br><span class="mu">${t.time} · spot ${t.entry}</span></td><td class="r"><b>₹${o.sl_prem}</b> (${pcn(o.sl_prem,o.entry_prem)}%)<br><span class="mu">spot ${t.sl}</span></td><td class="g">T1 <b>₹${o.t1_prem}</b> (+${pcn(o.t1_prem,o.entry_prem)}%)<br>T3 <b>₹${o.t3_prem}</b> (+${pcn(o.t3_prem,o.entry_prem)}%)</td><td><b>${t.why}</b><br><span class="mu">exit premium ₹${o.exit_prem} · by ${t.exit_time}</span></td><td class="${cl(t.pnl_opt)}"><b>₹${rup(t.pnl_opt)}</b><br><span class="mu">${o.pct>0?'+':''}${o.pct}% on premium</span></td></tr>`}).join('')}</table></div>`}
+function showDay(ts){const L=BTD.trades.filter(t=>t.ts==ts),x=BTD.days.find(z=>z.ts==ts);$('#btday').innerHTML=`<div class="box" style="margin:10px 0"><b>${x.date}</b>: <b class="${cl(x.pnl)}">₹${rup(x.pnl)}</b> · ${x.n} trades · ${x.wins} win · equity end ₹${x.end.toLocaleString('en-IN')}${optRows(L,L.length)}</div>`}
+function calHtml(d){const D={};d.days.forEach(x=>D[x.ts]=x);const mx=Math.max(1,...d.days.map(x=>Math.abs(x.pnl))),f=new Date(d.days[0].ts*864e5),l=new Date(d.days[d.days.length-1].ts*864e5);let y=f.getUTCFullYear(),m=f.getUTCMonth(),out='';
+ while(y<l.getUTCFullYear()||(y==l.getUTCFullYear()&&m<=l.getUTCMonth())){const dim=new Date(Date.UTC(y,m+1,0)).getUTCDate(),off=(new Date(Date.UTC(y,m,1)).getUTCDay()+6)%7;let c='<div class="cal">'+['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(n=>`<b class="mu" style="font-size:11px">${n}</b>`).join(''),mp=0,g=0,r=0;
+  for(let i=0;i<off;i++)c+='<div></div>';
+  for(let dd=1;dd<=dim;dd++){const ts=Math.floor(Date.UTC(y,m,dd)/864e5),x=D[ts],wk=(off+dd-1)%7>4;
+   if(x){mp+=x.pnl;if(x.pnl>0)g++;else if(x.pnl<0)r++;c+=`<div class="cd" style="background:rgba(${x.pnl>=0?'22,163,74':'220,38,38'},${(.2+.6*Math.abs(x.pnl)/mx).toFixed(2)});cursor:pointer" onclick="showDay(${ts})"><span>${dd}</span><b>${x.pnl>0?'+':''}${x.pnl.toLocaleString('en-IN')}</b><small>${x.n} trade${x.n>1?'s':''}</small></div>`}
+   else c+=`<div class="cd" style="background:${wk?'#f8fafc':'#f1f5f9'}"><span class="mu">${dd}</span></div>`}
+  out+=`<h4 style="margin:12px 0 6px">${MON[m]} ${y} <span class="${cl(mp)}">₹${rup(mp)}</span> <span class="mu" style="font-weight:400">${g} green · ${r} red days</span></h4>${c}</div>`;m++;if(m>11){m=0;y++}}
+ return out}
+function optSec(d){const T=d.opt_total;if(!T||!T.n)return `<p class="y">Ya settings madhe ek pan trade nahi milala (skipped: ${d.skipped_n||0}). Capital vadhva kinva symbols badla.</p>`;
+ const c=d.opt_curve.map(v=>v+d.cap),mn=Math.min(d.cap,...c),mx=Math.max(d.cap,...c),W=600,Hh=130,y=v=>Hh-8-(v-mn)/((mx-mn)||1)*(Hh-16),pts=c.map((v,i)=>`${(i/Math.max(1,c.length-1))*W},${y(v)}`).join(' '),ret=((T.final-d.cap)/d.cap*100).toFixed(1);
+ const sk=Object.entries(d.skipped).map(([k,v])=>`${k}: ${v}`).join(' · '),as=d.symbols.filter(s=>s.iv).map(s=>`${s.name}: IV ${s.iv}% · lot ${s.lot} · ${s.expiry_rule}`).join(' | '),er=d.symbols.filter(s=>s.error).map(s=>`${s.name}: ${s.error}`).join(' | ');
+ return `<h3 style="margin:14px 0 6px;font-size:16px">Option trades (CALL / PUT) · capital ₹${d.cap.toLocaleString('en-IN')} · ${d.first} to ${d.last}</h3><div class="lv"><div>Start capital<b>₹${d.cap.toLocaleString('en-IN')}</b></div><div>End equity<b class="${cl(T.final-d.cap)}">₹${T.final.toLocaleString('en-IN')}</b>${ret}%</div><div>Total P&amp;L<b class="${cl(T.total)}">₹${rup(T.total)}</b></div><div>Trades taken<b>${T.n}</b>${T.days?(T.n/T.days).toFixed(1)+' / day':''}</div><div>Win rate<b>${T.win}%</b></div><div>Profit factor<b>${T.pf??'-'}</b></div><div>Green / Red days<b><span class="g">${T.green}</span> / <span class="r">${T.red}</span></b></div><div>Best / Worst trade<b style="font-size:13px">₹${rup(T.best)} / ₹${rup(T.worst)}</b></div><div>Max drawdown<b class="r">₹${T.dd_eq.toLocaleString('en-IN')}</b></div></div>
+ <p class="mu">${sk?'Skipped: '+sk+'. ':''}${er}</p>
+ <svg viewBox="0 0 ${W} ${Hh}" style="width:100%;max-height:150px"><line x1="0" x2="${W}" y1="${y(d.cap)}" y2="${y(d.cap)}" stroke="#cbd5e1" stroke-dasharray="4"/><polyline fill="none" stroke="${c[c.length-1]>=d.cap?'#16a34a':'#dc2626'}" stroke-width="2" points="${pts}"/></svg><div class="mu" style="text-align:center">Equity curve (₹) after each trade</div>
+ <h3 style="margin:14px 0 6px;font-size:16px">Calendar: daily profit / loss <span class="mu" style="font-size:12px;font-weight:400">(day var click = tya divasache trades)</span></h3>${calHtml(d)}<div id="btday"></div>
+ <p class="mu">${as}. Premiums = Black-Scholes estimate (assumed IV), repriced at each exit (theta included). Same ORB rule roj punha: ek trade exit jhalyavar navin trade sathi price adhi range chya aat yeun parat baher close vhava. Max ${d.maxday||8} trades/day, 1 trade open ek veli jar capital kami asel. Lot size broker madhe verify kara.</p>
+ <h3 style="margin:14px 0 6px;font-size:16px">Trade log</h3>${optRows(d.trades,d.trades.length)}`}
 async function runBT(){$('#btst').textContent='Running… (10-40 sec)';
- try{const d=await(await fetch(`/api/backtest?symbols=${encodeURIComponent($('#btsym').value)}&side=${$('#btside').value}&cost=${$('#btcost').value}&iv=${$('#btiv').value}&lot=${$('#btlot').value}&ocost=${$('#btoc').value||60}&capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
+ try{const d=await(await fetch(`/api/backtest?symbols=${encodeURIComponent($('#btsym').value)}&side=${$('#btside').value}&cost=${$('#btcost').value}&iv=${$('#btiv').value}&lot=${$('#btlot').value}&ocost=${$('#btoc').value||60}&maxday=${$('#btmd').value||8}&reent=${$('#btre').value||4}&capital=${$('#cap').value}&risk=${$('#rk').value}`)).json();
   if(d.error){$('#btst').textContent=d.error;return}
-  const T=d.total,oc={};d.trades.forEach(t=>oc[t.why]=(oc[t.why]||0)+1);if(!T.n){$('#btst').textContent='No trades found in the data (Yahoo gives ~60 days).';$('#bt').innerHTML='';return}
+  BTD=d;const T=d.total,oc={};d.trades.forEach(t=>oc[t.why]=(oc[t.why]||0)+1);if(!T.n){$('#btst').textContent='No trades found in the data (Yahoo gives ~60 days).';$('#bt').innerHTML='';return}
   $('#btst').textContent=`${d.first} to ${d.last}`;const c=d.curve,mn=Math.min(0,...c),mx=Math.max(0,...c),W=600,Hh=130,y=v=>Hh-8-(v-mn)/((mx-mn)||1)*(Hh-16);
   const pts=c.map((v,i)=>`${(i/Math.max(1,c.length-1))*W},${y(v)}`).join(' ');
   $('#bt').innerHTML=optSec(d)+`<details><summary><b>Underlying (spot) results &amp; trade log</b></summary><div class="lv"><div>Trades<b>${T.n}</b></div><div>Win rate<b>${T.win}%</b></div><div>Avg R / trade<b class="${cl(T.avg)}">${T.avg}</b></div><div>Total R<b class="${cl(T.total)}">${T.total}</b></div><div>P&amp;L (₹, at your risk %)<b class="${cl(T.pnl)}">${T.pnl.toLocaleString('en-IN')}</b></div><div>Profit factor<b>${T.pf??'-'}</b></div><div>Max drawdown<b class="r">${T.dd}R (₹${T.ddr.toLocaleString('en-IN')})</b></div></div>
